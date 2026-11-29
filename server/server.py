@@ -1,0 +1,169 @@
+"""
+Phone Remote - الابتوب يعرض نافذة فيها QR وكود، والهاتف يتصل تلقائياً.
+المتطلبات:  pip install aiohttp pynput qrcode pillow
+"""
+import asyncio, json, os, secrets, socket, sys, threading, tkinter as tk
+from aiohttp import web, WSMsgType
+from pynput.mouse import Controller as Mouse, Button
+from pynput.keyboard import Controller as Keyboard, Key
+
+PORT, DISCOVERY_PORT = 8765, 8766
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+CFG = os.path.join(os.path.expanduser("~"), ".phone_remote.json")
+
+
+def load_pin():
+    """كود اقتران ثابت (يُنشأ مرة واحدة) حتى لا تدخله كل مرة."""
+    try:
+        with open(CFG) as f:
+            return json.load(f)["pin"]
+    except Exception:
+        pin = "".join(secrets.choice("0123456789") for _ in range(6))
+        with open(CFG, "w") as f:
+            json.dump({"pin": pin}, f)
+        return pin
+
+
+PIN = load_pin()
+clients = 0
+mouse, keyboard = Mouse(), Keyboard()
+BUTTONS = {"left": Button.left, "right": Button.right, "middle": Button.middle}
+KEYS = {
+    "enter": Key.enter, "backspace": Key.backspace, "tab": Key.tab, "esc": Key.esc,
+    "space": Key.space, "up": Key.up, "down": Key.down, "left": Key.left,
+    "right": Key.right, "home": Key.home, "end": Key.end, "delete": Key.delete,
+    "win": Key.cmd, "volup": getattr(Key, "media_volume_up", None),
+    "voldown": getattr(Key, "media_volume_down", None),
+    "mute": getattr(Key, "media_volume_mute", None),
+}
+MODS = {"ctrl": Key.ctrl, "alt": Key.alt, "shift": Key.shift, "win": Key.cmd}
+
+
+def handle(m):
+    t = m.get("t")
+    if t == "move":
+        mouse.move(int(m["dx"]), int(m["dy"]))
+    elif t == "click":
+        mouse.click(BUTTONS.get(m.get("b", "left"), Button.left), int(m.get("n", 1)))
+    elif t == "down":
+        mouse.press(BUTTONS.get(m.get("b", "left"), Button.left))
+    elif t == "up":
+        mouse.release(BUTTONS.get(m.get("b", "left"), Button.left))
+    elif t == "scroll":
+        mouse.scroll(int(m.get("dx", 0)), int(m.get("dy", 0)))
+    elif t == "text":
+        keyboard.type(str(m["s"])[:200])
+    elif t == "key":
+        k = KEYS.get(m["k"])
+        if k:
+            keyboard.tap(k)
+    elif t == "combo":
+        mods = [MODS[x] for x in m.get("mods", []) if x in MODS]
+        k = KEYS.get(m["k"]) or m["k"]
+        for x in mods:
+            keyboard.press(x)
+        keyboard.tap(k)
+        for x in reversed(mods):
+            keyboard.release(x)
+
+
+def pin_ok(request):
+    return secrets.compare_digest(request.query.get("k", ""), PIN)
+
+
+async def ws_handler(request):
+    global clients
+    if not pin_ok(request):
+        return web.Response(status=403, text="كود غير صحيح")
+    ws = web.WebSocketResponse(heartbeat=20)
+    await ws.prepare(request)
+    clients += 1
+    try:
+        async for msg in ws:
+            if msg.type == WSMsgType.TEXT:
+                try:
+                    handle(json.loads(msg.data))
+                except Exception as e:
+                    print("خطأ:", e)
+    finally:
+        clients -= 1
+    return ws
+
+
+async def index(request):
+    if not pin_ok(request):
+        return web.Response(status=403, text="امسح رمز QR من نافذة البرنامج على الابتوب.")
+    return web.FileResponse(os.path.join(HERE, "index.html"))
+
+
+class Discovery(asyncio.DatagramProtocol):
+    """التطبيق يرسل نداءً على الشبكة، والابتوب يرد باسمه ليظهر في التطبيق."""
+    def connection_made(self, transport):
+        self.t = transport
+
+    def datagram_received(self, data, addr):
+        if data.strip() == b"PHONE_REMOTE_DISCOVER":
+            self.t.sendto(json.dumps({"name": socket.gethostname(), "port": PORT}).encode(), addr)
+
+
+async def start_discovery(app):
+    loop = asyncio.get_running_loop()
+    await loop.create_datagram_endpoint(Discovery, local_addr=("0.0.0.0", DISCOVERY_PORT), allow_broadcast=True)
+
+
+def run_server():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    app = web.Application()
+    app.add_routes([web.get("/", index), web.get("/ws", ws_handler)])
+    app.on_startup.append(start_discovery)
+    runner = web.AppRunner(app)
+    loop.run_until_complete(runner.setup())
+    loop.run_until_complete(web.TCPSite(runner, "0.0.0.0", PORT).start())
+    loop.run_forever()
+
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def main():
+    threading.Thread(target=run_server, daemon=True).start()
+    url = f"http://{local_ip()}:{PORT}/?k={PIN}"
+
+    root = tk.Tk()
+    root.title("Phone Remote")
+    root.resizable(False, False)
+    f = ("Segoe UI", 13)
+    tk.Label(root, text="امسح الرمز بكاميرا الهاتف", font=f).pack(padx=24, pady=(16, 6))
+    try:
+        import qrcode
+        from PIL import ImageTk
+        img = ImageTk.PhotoImage(qrcode.make(url).resize((240, 240)))
+        lbl = tk.Label(root, image=img)
+        lbl.image = img
+        lbl.pack()
+    except Exception:
+        tk.Label(root, text=url, wraplength=300).pack()
+    tk.Label(root, text="أو افتح التطبيق وأدخل الكود:", font=f).pack(pady=(12, 0))
+    tk.Label(root, text=PIN, font=("Consolas", 26, "bold")).pack()
+    status = tk.Label(root, text="بانتظار الهاتف…", font=f, fg="#888")
+    status.pack(pady=(10, 16))
+
+    def tick():
+        status.config(text="✔ الهاتف متصل" if clients else "بانتظار الهاتف…", fg="#1a9d55" if clients else "#888")
+        root.after(500, tick)
+
+    tick()
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

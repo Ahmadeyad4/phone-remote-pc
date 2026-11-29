@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>ريموت الابتوب</title>
+<style>
+  :root{--bg:#14171c;--pad:#1d222a;--edge:#2c333d;--ink:#e8ecf1;--dim:#8b95a3;--ok:#4cc38a;--bad:#e5645b;--key:#262d37}
+  @media (prefers-color-scheme: light){
+    :root{--bg:#eef1f4;--pad:#fff;--edge:#d3d9e0;--ink:#1a1f26;--dim:#667080;--key:#e4e8ed}
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;touch-action:none;user-select:none}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,"Segoe UI",Tahoma,sans-serif}
+  body{display:flex;flex-direction:column;gap:10px;padding:max(10px,env(safe-area-inset-top)) 10px max(10px,env(safe-area-inset-bottom))}
+  header{display:flex;align-items:center;justify-content:space-between;font-size:14px;color:var(--dim)}
+  #dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--bad);margin-inline-end:6px}
+  #dot.on{background:var(--ok)}
+  #pad{flex:1;display:flex;align-items:center;justify-content:center;background:var(--pad);border:1px solid var(--edge);
+       border-radius:18px;color:var(--dim);font-size:15px;text-align:center;padding:20px}
+  #pad.active{border-color:var(--ok)}
+  .row{display:flex;gap:8px;direction:ltr}
+  .row button{flex:1;height:54px;border:1px solid var(--edge);border-radius:12px;background:var(--key);color:var(--ink);font-size:15px}
+  .row button:active,.row button.held{background:var(--ok);color:#06210f}
+  .row .wide{flex:2}
+  #typing{direction:rtl}
+  #typing input{width:100%;height:48px;border:1px solid var(--edge);border-radius:12px;background:var(--pad);color:var(--ink);
+       font-size:17px;padding:0 14px;user-select:text;touch-action:auto}
+</style>
+</head>
+<body>
+<header><span><i id="dot"></i><span id="status">غير متصل</span></span><span>لوحة اللمس</span></header>
+
+<div id="pad">اسحب بإصبع للتحريك · نقرة = كليك · إصبعان = تمرير<br>نقرتان ثم سحب = سحب وإفلات</div>
+
+<div class="row">
+  <button data-b="left">يسار</button>
+  <button data-b="middle">وسط</button>
+  <button data-b="right">يمين</button>
+</div>
+
+<div class="row">
+  <button data-k="esc">Esc</button>
+  <button data-k="tab">Tab</button>
+  <button data-k="up">↑</button>
+  <button data-k="down">↓</button>
+  <button data-k="left">←</button>
+  <button data-k="right">→</button>
+</div>
+
+<div class="row">
+  <button data-c="ctrl+c">نسخ</button>
+  <button data-c="ctrl+v">لصق</button>
+  <button data-c="alt+tab">تبديل</button>
+  <button data-k="win">Win</button>
+  <button data-k="voldown">🔉</button>
+  <button data-k="volup">🔊</button>
+</div>
+
+<div id="typing">
+  <input id="txt" type="text" placeholder="اضغط هنا للكتابة على الابتوب" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+</div>
+
+<script>
+const q = new URLSearchParams(location.search);
+const dot = document.getElementById('dot'), status = document.getElementById('status');
+let ws, queue = [];
+
+function connect(){
+  ws = new WebSocket(`ws://${location.host}/ws?k=${encodeURIComponent(q.get('k')||'')}`);
+  ws.onopen  = () => { dot.className='on'; status.textContent='متصل'; };
+  ws.onclose = () => { dot.className=''; status.textContent='إعادة الاتصال…'; setTimeout(connect,1000); };
+}
+connect();
+const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
+
+/* ---------- لوحة اللمس ---------- */
+const pad = document.getElementById('pad');
+const SPEED = 1.6;           // حساسية المؤشر
+const TAP_MS = 220, TAP_PX = 8;
+let last = null, startT = 0, moved = 0, fingers = 0, lastTapEnd = 0, dragging = false, scrollAcc = 0;
+
+const pt = e => ({x:e.touches[0].clientX, y:e.touches[0].clientY});
+const mid = e => ({x:(e.touches[0].clientX+e.touches[1].clientX)/2, y:(e.touches[0].clientY+e.touches[1].clientY)/2});
+
+pad.addEventListener('touchstart', e => {
+  e.preventDefault();
+  pad.classList.add('active');
+  fingers = Math.max(fingers, e.touches.length);
+  if (e.touches.length === 1){
+    startT = Date.now(); moved = 0; fingers = 1;
+    last = pt(e);
+    if (Date.now() - lastTapEnd < 300){ dragging = true; send({t:'down', b:'left'}); }
+  } else if (e.touches.length === 2){
+    last = mid(e);
+  }
+}, {passive:false});
+
+pad.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (!last) return;
+  if (e.touches.length === 1){
+    const p = pt(e), dx = p.x-last.x, dy = p.y-last.y;
+    moved += Math.abs(dx)+Math.abs(dy);
+    const accel = 1 + Math.min(Math.hypot(dx,dy)/12, 2);   // تسارع بسيط مع السرعة
+    send({t:'move', dx:Math.round(dx*SPEED*accel), dy:Math.round(dy*SPEED*accel)});
+    last = p;
+  } else if (e.touches.length === 2){
+    const p = mid(e);
+    moved += 99;
+    scrollAcc += (p.y-last.y);
+    const steps = Math.trunc(scrollAcc/6);
+    if (steps){ send({t:'scroll', dx:0, dy:-steps}); scrollAcc -= steps*6; }
+    last = p;
+  }
+}, {passive:false});
+
+pad.addEventListener('touchend', e => {
+  e.preventDefault();
+  if (e.touches.length > 0) return;
+  pad.classList.remove('active');
+  const quick = Date.now()-startT < TAP_MS && moved < TAP_PX;
+  if (dragging){ send({t:'up', b:'left'}); dragging = false; }
+  else if (quick){
+    send({t:'click', b: fingers === 2 ? 'right' : 'left'});
+    lastTapEnd = Date.now();
+  }
+  last = null; fingers = 0; scrollAcc = 0;
+}, {passive:false});
+
+/* ---------- أزرار الماوس (مع إمكانية الإبقاء للسحب) ---------- */
+document.querySelectorAll('[data-b]').forEach(b => {
+  const btn = b.dataset.b;
+  b.addEventListener('touchstart', e => { e.preventDefault(); b.classList.add('held'); send({t:'down', b:btn}); }, {passive:false});
+  const up = e => { e.preventDefault(); b.classList.remove('held'); send({t:'up', b:btn}); };
+  b.addEventListener('touchend', up, {passive:false});
+  b.addEventListener('touchcancel', up, {passive:false});
+});
+
+/* ---------- مفاتيح خاصة واختصارات ---------- */
+document.querySelectorAll('[data-k]').forEach(b =>
+  b.addEventListener('click', () => send({t:'key', k:b.dataset.k})));
+document.querySelectorAll('[data-c]').forEach(b =>
+  b.addEventListener('click', () => {
+    const parts = b.dataset.c.split('+'), k = parts.pop();
+    send({t:'combo', mods:parts, k});
+  }));
+
+/* ---------- الكتابة ---------- */
+const txt = document.getElementById('txt');
+let prev = '';
+txt.addEventListener('input', e => {
+  if (e.isComposing) return;
+  const cur = txt.value;
+  if (cur.length > prev.length && cur.startsWith(prev)) send({t:'text', s:cur.slice(prev.length)});
+  else if (cur.length < prev.length) for (let i=0;i<prev.length-cur.length;i++) send({t:'key', k:'backspace'});
+  else send({t:'text', s:cur});
+  prev = cur;
+  if (cur.length > 40){ txt.value = prev = ''; }   // تفريغ الحقل دورياً
+});
+txt.addEventListener('compositionend', () => { send({t:'text', s:txt.value.slice(prev.length)}); prev = txt.value; });
+txt.addEventListener('keydown', e => {
+  if (e.key === 'Enter'){ e.preventDefault(); send({t:'key', k:'enter'}); txt.value = prev = ''; }
+  if (e.key === 'Backspace' && txt.value === ''){ send({t:'key', k:'backspace'}); }
+});
+</script>
+</body>
+</html>
