@@ -1,0 +1,71 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build APK
+        run: |
+          flutter create --platforms=android --org com.phoneremote --project-name phone_remote build_app
+          cp app/lib/main.dart build_app/lib/main.dart
+          cd build_app
+          flutter pub add web_socket_channel shared_preferences
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application android:usesCleartextTraffic="true"|' android/app/src/main/AndroidManifest.xml
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk ../PhoneRemote.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: PhoneRemote.apk
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build PhoneRemote.exe
+        run: |
+          pip install aiohttp pynput qrcode pillow pyinstaller
+          cd server
+          pyinstaller --onefile --noconsole --name PhoneRemote --add-data "index.html;." --collect-submodules pynput server.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: server/dist/PhoneRemote.exe
+
+  release:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: ncipollo/release-action@v1
+        with:
+          tag: latest
+          name: Phone Remote (أحدث نسخة)
+          body: "PhoneRemote.apk للهاتف، و PhoneRemote.exe للابتوب (ويندوز)."
+          artifacts: "out/*"
+          allowUpdates: true
+          replacesArtifacts: true
+          makeLatest: true
+          commit: ${{ github.sha }}
