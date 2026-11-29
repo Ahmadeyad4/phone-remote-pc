@@ -12,16 +12,26 @@ HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 CFG = os.path.join(os.path.expanduser("~"), ".phone_remote.json")
 
 
+def load_cfg():
+    try:
+        with open(CFG, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_cfg(c):
+    with open(CFG, "w", encoding="utf-8") as f:
+        json.dump(c, f)
+
+
 def load_pin():
     """كود اقتران ثابت (يُنشأ مرة واحدة) حتى لا تدخله كل مرة."""
-    try:
-        with open(CFG) as f:
-            return json.load(f)["pin"]
-    except Exception:
-        pin = "".join(secrets.choice("0123456789") for _ in range(6))
-        with open(CFG, "w") as f:
-            json.dump({"pin": pin}, f)
-        return pin
+    c = load_cfg()
+    if not c.get("pin"):
+        c["pin"] = "".join(secrets.choice("0123456789") for _ in range(6))
+        save_cfg(c)
+    return c["pin"]
 
 
 PIN = load_pin()
@@ -134,6 +144,41 @@ def local_ip():
         s.close()
 
 
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_cmd():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --minimized'
+    return f'"{sys.executable}" "{os.path.abspath(__file__)}" --minimized'
+
+
+def autostart_supported():
+    return sys.platform == "win32"
+
+
+def autostart_enabled():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, "PhoneRemote")
+        return True
+    except Exception:
+        return False
+
+
+def autostart_set(on):
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, "PhoneRemote", 0, winreg.REG_SZ, autostart_cmd())
+        else:
+            try:
+                winreg.DeleteValue(k, "PhoneRemote")
+            except FileNotFoundError:
+                pass
+
+
 def main():
     threading.Thread(target=run_server, daemon=True).start()
     url = f"http://{local_ip()}:{PORT}/?k={PIN}"
@@ -155,7 +200,34 @@ def main():
     tk.Label(root, text="أو افتح التطبيق وأدخل الكود:", font=f).pack(pady=(12, 0))
     tk.Label(root, text=PIN, font=("Consolas", 26, "bold")).pack()
     status = tk.Label(root, text="بانتظار الهاتف…", font=f, fg="#888")
-    status.pack(pady=(10, 16))
+    status.pack(pady=(10, 8))
+
+    if autostart_supported():
+        # أول تشغيل: فعّل التشغيل مع ويندوز تلقائياً (يمكنك إلغاؤه من الخيار أدناه)
+        cfg = load_cfg()
+        if not cfg.get("autostart_init"):
+            try:
+                autostart_set(True)
+            except Exception:
+                pass
+            cfg["autostart_init"] = True
+            save_cfg(cfg)
+        var = tk.BooleanVar(value=autostart_enabled())
+
+        def toggle():
+            try:
+                autostart_set(var.get())
+            except Exception:
+                var.set(autostart_enabled())
+
+        tk.Checkbutton(root, text="تشغيل تلقائي مع ويندوز", variable=var, command=toggle, font=("Segoe UI", 11)).pack()
+
+    tk.Button(root, text="إيقاف البرنامج", command=lambda: os._exit(0)).pack(pady=(8, 16))
+
+    # زر الإغلاق (X) يصغّر النافذة فقط حتى يبقى التحكم شغالاً
+    root.protocol("WM_DELETE_WINDOW", root.iconify)
+    if "--minimized" in sys.argv:
+        root.iconify()
 
     def tick():
         status.config(text="✔ الهاتف متصل" if clients else "بانتظار الهاتف…", fg="#1a9d55" if clients else "#888")
