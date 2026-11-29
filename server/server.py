@@ -2,7 +2,7 @@
 Phone Remote - الابتوب يعرض نافذة فيها QR وكود، والهاتف يتصل تلقائياً.
 المتطلبات:  pip install aiohttp pynput qrcode pillow
 """
-import asyncio, json, os, secrets, socket, sys, threading, tkinter as tk
+import asyncio, json, os, queue, secrets, socket, sys, threading, tkinter as tk
 from aiohttp import web, WSMsgType
 from pynput.mouse import Controller as Mouse, Button
 from pynput.keyboard import Controller as Keyboard, Key
@@ -179,6 +179,33 @@ def autostart_set(on):
                 pass
 
 
+ui_q = queue.Queue()  # أوامر قادمة من أيقونة الشريط إلى النافذة
+
+
+def tray_image():
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((6, 6, 58, 58), radius=14, fill=(76, 195, 138, 255))
+    d.ellipse((24, 24, 40, 40), fill=(255, 255, 255, 255))
+    return img
+
+
+def start_tray():
+    """أيقونة صغيرة قرب الساعة. إذا فشلت نرجع للتصغير العادي."""
+    try:
+        import pystray
+        menu = pystray.Menu(
+            pystray.MenuItem("فتح النافذة (QR والكود)", lambda: ui_q.put("show"), default=True),
+            pystray.MenuItem("إيقاف", lambda: ui_q.put("quit")),
+        )
+        icon = pystray.Icon("PhoneRemote", tray_image(), "Phone Remote", menu)
+        icon.run_detached()
+        return icon
+    except Exception:
+        return None
+
+
 def main():
     threading.Thread(target=run_server, daemon=True).start()
     url = f"http://{local_ip()}:{PORT}/?k={PIN}"
@@ -222,16 +249,38 @@ def main():
 
         tk.Checkbutton(root, text="تشغيل تلقائي مع ويندوز", variable=var, command=toggle, font=("Segoe UI", 11)).pack()
 
-    tk.Button(root, text="إيقاف البرنامج", command=lambda: os._exit(0)).pack(pady=(8, 16))
+    tray = start_tray()
 
-    # زر الإغلاق (X) يصغّر النافذة فقط حتى يبقى التحكم شغالاً
-    root.protocol("WM_DELETE_WINDOW", root.iconify)
+    def quit_app():
+        if tray:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        os._exit(0)
+
+    tk.Button(root, text="إيقاف البرنامج", command=quit_app).pack(pady=(8, 16))
+
+    # زر الإغلاق (X) يخفي النافذة فقط ويبقى البرنامج شغالاً في الخلفية
+    hide = root.withdraw if tray else root.iconify
+    root.protocol("WM_DELETE_WINDOW", hide)
     if "--minimized" in sys.argv:
-        root.iconify()
+        hide()  # عند التشغيل مع ويندوز: يبدأ مخفياً تماماً
 
     def tick():
         status.config(text="✔ الهاتف متصل" if clients else "بانتظار الهاتف…", fg="#1a9d55" if clients else "#888")
-        root.after(500, tick)
+        try:
+            while True:
+                cmd = ui_q.get_nowait()
+                if cmd == "show":
+                    root.deiconify()
+                    root.lift()
+                    root.focus_force()
+                elif cmd == "quit":
+                    quit_app()
+        except queue.Empty:
+            pass
+        root.after(300, tick)
 
     tick()
     root.mainloop()
