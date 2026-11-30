@@ -43,16 +43,36 @@ jobs:
           python-version: "3.12"
       - name: Build PhoneRemote.exe
         run: |
-          pip install aiohttp pynput qrcode pillow pystray pyinstaller
+          pip install aiohttp pynput qrcode pillow pystray androidtvremote2 zeroconf pyinstaller
           cd server
-          pyinstaller --onefile --noconsole --name PhoneRemote --add-data "index.html;." --collect-submodules pynput --collect-submodules pystray server.py
+          pyinstaller --onefile --noconsole --name PhoneRemote --add-data "index.html;." --collect-submodules pynput --collect-submodules pystray --collect-all androidtvremote2 --collect-submodules zeroconf --hidden-import cryptography --hidden-import aiofiles server.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
           path: server/dist/PhoneRemote.exe
 
+  tv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build TV APK
+        working-directory: tv
+        run: gradle assembleDebug --no-daemon
+      - run: cp tv/app/build/outputs/apk/debug/app-debug.apk PhoneRemoteTV.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-apk
+          path: PhoneRemoteTV.apk
+
   release:
-    needs: [android, windows]
+    needs: [android, windows, tv]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -65,7 +85,7 @@ jobs:
         with:
           tag: latest
           name: Phone Remote (أحدث نسخة)
-          body: "PhoneRemote.apk للهاتف، و PhoneRemote.exe للابتوب (ويندوز)."
+          body: "PhoneRemote.apk للهاتف، PhoneRemoteTV.apk للتلفزيون (أندرويد تي في)، PhoneRemote.exe للابتوب (ويندوز)."
           artifacts: "out/*"
           allowUpdates: true
           replacesArtifacts: true
