@@ -2,7 +2,7 @@
 Phone Remote - الابتوب يعرض نافذة فيها QR وكود، والهاتف يتصل تلقائياً.
 المتطلبات:  pip install aiohttp pynput qrcode pillow
 """
-import asyncio, json, os, queue, secrets, socket, sys, threading, tkinter as tk
+import asyncio, json, os, queue, secrets, socket, sys, threading, time, tkinter as tk
 from aiohttp import web, WSMsgType
 from pynput.mouse import Controller as Mouse, Button
 from pynput.keyboard import Controller as Keyboard, Key
@@ -77,6 +77,126 @@ def handle(m):
             keyboard.release(x)
 
 
+# ---------------- التحكم بشاشة Android TV ----------------
+# الابتوب يعمل كجسر: الهاتف يرسل الأمر للبرنامج، والبرنامج يرسله للتلفزيون (بروتوكول Android TV Remote v2)
+TVKEYS = {
+    "UP": 19, "DOWN": 20, "LEFT": 21, "RIGHT": 22, "OK": 23, "BACK": 4, "HOME": 3,
+    "MENU": 82, "POWER": 26, "VOLUP": 24, "VOLDOWN": 25, "MUTE": 164, "PLAY": 85,
+    "NEXT": 87, "PREV": 88, "ENTER": 66, "DEL": 67, "CHUP": 166, "CHDOWN": 167,
+}
+tv = {"remote": None}
+
+
+def tv_files():
+    base = os.path.expanduser("~")
+    return os.path.join(base, ".phone_remote_tv_cert.pem"), os.path.join(base, ".phone_remote_tv_key.pem")
+
+
+async def tv_send(ws, **kw):
+    await ws.send_str(json.dumps(kw, ensure_ascii=False))
+
+
+def tv_scan():
+    """يبحث عن شاشات Android TV على الشبكة (mDNS)."""
+    from zeroconf import ServiceBrowser, Zeroconf, IPVersion
+    found = {}
+
+    class Listener:
+        def add_service(self, zc, type_, name):
+            try:
+                info = zc.get_service_info(type_, name, timeout=2000)
+                addrs = info.parsed_addresses(IPVersion.V4Only) if info else []
+                if addrs:
+                    found[addrs[0]] = name.split("._androidtvremote2")[0]
+            except Exception:
+                pass
+
+        def update_service(self, zc, type_, name):
+            pass
+
+        def remove_service(self, zc, type_, name):
+            pass
+
+    zc = Zeroconf()
+    try:
+        ServiceBrowser(zc, "_androidtvremote2._tcp.local.", Listener())
+        time.sleep(3.5)
+    finally:
+        zc.close()
+    return [{"name": n, "ip": ip} for ip, n in found.items()]
+
+
+async def tv_open(host, ws):
+    from androidtvremote2 import AndroidTVRemote, InvalidAuth
+    cert, key = tv_files()
+    old = tv["remote"]
+    if old:
+        try:
+            old.disconnect()
+        except Exception:
+            pass
+    r = AndroidTVRemote("Phone Remote", cert, key, host)
+    generated = await r.async_generate_cert_if_missing()
+    tv["remote"] = r
+    need_pair = bool(generated)
+    if not need_pair:
+        try:
+            await r.async_connect()
+            r.keep_reconnecting()
+            await tv_send(ws, t="tv_state", state="connected")
+            return
+        except InvalidAuth:
+            need_pair = True
+    if need_pair:
+        await r.async_start_pairing()
+        await tv_send(ws, t="tv_state", state="need_code")
+
+
+async def tv_pair(code, ws):
+    from androidtvremote2 import InvalidAuth, ConnectionClosed
+    r = tv["remote"]
+    if not r:
+        return
+    try:
+        await r.async_finish_pairing(code.strip())
+        await r.async_connect()
+        r.keep_reconnecting()
+        await tv_send(ws, t="tv_state", state="connected")
+    except InvalidAuth:
+        await tv_send(ws, t="tv_state", state="need_code", msg="الكود غير صحيح، جرّب مرة ثانية")
+    except ConnectionClosed:
+        await r.async_start_pairing()
+        await tv_send(ws, t="tv_state", state="need_code", msg="انتهت المهلة، اكتب الكود الجديد الظاهر على الشاشة")
+
+
+async def handle_tv(m, ws):
+    t = m["t"]
+    try:
+        if t == "tv_scan":
+            tvs = await asyncio.get_running_loop().run_in_executor(None, tv_scan)
+            await tv_send(ws, t="tv_list", tvs=tvs)
+        elif t == "tv_connect":
+            await tv_open(str(m["host"]), ws)
+        elif t == "tv_code":
+            await tv_pair(str(m["code"]), ws)
+        elif t == "tv_key":
+            r, code = tv["remote"], TVKEYS.get(m.get("k"))
+            if r and code:
+                r.send_key_command(code)
+        elif t == "tv_text":
+            if tv["remote"]:
+                tv["remote"].send_text(str(m["s"])[:200])
+        elif t == "tv_app":
+            if tv["remote"]:
+                tv["remote"].send_launch_app_command(str(m["link"]))
+    except ImportError:
+        await tv_send(ws, t="tv_state", state="error", msg="مكتبات التلفزيون غير مثبتة على الابتوب")
+    except Exception as e:
+        if t in ("tv_scan", "tv_connect", "tv_code"):
+            await tv_send(ws, t="tv_state", state="error", msg="تعذّر الاتصال بالتلفزيون. تأكد أنه شغّال وعلى نفس الواي فاي.")
+        print("TV:", e)
+
+
 def pin_ok(request):
     return secrets.compare_digest(request.query.get("k", ""), PIN)
 
@@ -92,7 +212,11 @@ async def ws_handler(request):
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
                 try:
-                    handle(json.loads(msg.data))
+                    m = json.loads(msg.data)
+                    if str(m.get("t", "")).startswith("tv_"):
+                        await handle_tv(m, ws)
+                    else:
+                        handle(m)
                 except Exception as e:
                     print("خطأ:", e)
     finally:
@@ -184,6 +308,10 @@ ui_q = queue.Queue()  # أوامر قادمة من أيقونة الشريط إ�
 
 def tray_image():
     from PIL import Image, ImageDraw
+    try:
+        return Image.open(os.path.join(HERE, "icon.png")).convert("RGBA").resize((64, 64))
+    except Exception:
+        pass
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.rounded_rectangle((6, 6, 58, 58), radius=14, fill=(76, 195, 138, 255))
@@ -213,6 +341,12 @@ def main():
     root = tk.Tk()
     root.title("Phone Remote")
     root.resizable(False, False)
+    try:
+        _ic = tk.PhotoImage(file=os.path.join(HERE, "icon.png"))
+        root.iconphoto(True, _ic)
+        root._ic = _ic  # إبقاء مرجع حتى لا تُحذف الصورة
+    except Exception:
+        pass
     f = ("Segoe UI", 13)
     tk.Label(root, text="امسح الرمز بكاميرا الهاتف", font=f).pack(padx=24, pady=(16, 6))
     try:
