@@ -34,18 +34,20 @@ class Remote {
         Uri.parse('ws://$hostPort/ws?k=${Uri.encodeQueryComponent(token)}'));
     await ch.ready;
     _ch = ch;
+    _events = ch.stream.asBroadcastStream();
   }
 
-  Stream<dynamic>? get stream => _ch?.stream;
+  Stream<dynamic>? _events;
+  Stream<dynamic>? get stream => _events;
   void send(Map<String, dynamic> m) => _ch?.sink.add(jsonEncode(m));
   void close() => _ch?.sink.close();
 }
 
 /// ---------------- البحث التلقائي عن الابتوب ----------------
 class Laptop {
-  final String ip, name;
+  final String ip, name, type; // type: pc أو tv
   final int port;
-  Laptop(this.ip, this.name, this.port);
+  Laptop(this.ip, this.name, this.port, [this.type = 'pc']);
 }
 
 Future<List<Laptop>> discoverLaptops() async {
@@ -59,7 +61,8 @@ Future<List<Laptop>> discoverLaptops() async {
     try {
       final m = jsonDecode(utf8.decode(d.data));
       found[d.address.address] =
-          Laptop(d.address.address, '${m['name']}', (m['port'] ?? 8765) as int);
+          Laptop(d.address.address, '${m['name']}', (m['port'] ?? 8765) as int,
+              '${m['type'] ?? 'pc'}');
     } catch (_) {}
   });
   for (var i = 0; i < 3; i++) {
@@ -104,9 +107,11 @@ class _ConnectPageState extends State<ConnectPage> {
       _laptops = found;
       _searching = false;
     });
-    // ابتوب واحد وكود محفوظ: اتصل مباشرة بدون أي ضغطة
-    final pin = (await SharedPreferences.getInstance()).getString('pin');
-    if (found.length == 1 && pin != null && mounted) _open(found.first);
+    // جهاز واحد وكود محفوظ: اتصل مباشرة بدون أي ضغطة
+    if (found.length != 1) return;
+    final pin = (await SharedPreferences.getInstance())
+        .getString('pin_${found.first.ip}');
+    if (pin != null && mounted) _open(found.first);
   }
 
   Future<String?> _askPin({bool wrong = false}) {
@@ -141,7 +146,8 @@ class _ConnectPageState extends State<ConnectPage> {
 
   Future<void> _open(Laptop l) async {
     final prefs = await SharedPreferences.getInstance();
-    var pin = prefs.getString('pin');
+    final key = 'pin_${l.ip}';
+    var pin = prefs.getString(key);
     var wrong = false;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (pin == null || wrong) {
@@ -153,10 +159,12 @@ class _ConnectPageState extends State<ConnectPage> {
         await r
             .connect('${l.ip}:${l.port}', pin)
             .timeout(const Duration(seconds: 5));
-        await prefs.setString('pin', pin);
+        await prefs.setString(key, pin);
         if (!mounted) return;
-        await Navigator.of(context)
-            .push(MaterialPageRoute(builder: (_) => PadPage(remote: r)));
+        await Navigator.of(context).push(MaterialPageRoute(
+            builder: (_) => l.type == 'tv'
+                ? TvPage(remote: r, direct: true)
+                : PadPage(remote: r)));
         return;
       } catch (_) {
         wrong = true; // غالباً الكود خطأ
@@ -198,7 +206,7 @@ class _ConnectPageState extends State<ConnectPage> {
                   for (final l in _laptops)
                     Card(
                       child: ListTile(
-                        leading: const Icon(Icons.laptop),
+                        leading: Icon(l.type == 'tv' ? Icons.tv : Icons.laptop),
                         title: Text(l.name),
                         subtitle: Text(l.ip, textDirection: TextDirection.ltr),
                         onTap: () => _open(l),
@@ -222,7 +230,8 @@ class _ConnectPageState extends State<ConnectPage> {
 /// ---------------- شاشة التحكم ----------------
 class PadPage extends StatefulWidget {
   final Remote remote;
-  const PadPage({super.key, required this.remote});
+  final bool ownsRemote; // false عند فتحها من شاشة التلفزيون
+  const PadPage({super.key, required this.remote, this.ownsRemote = true});
   @override
   State<PadPage> createState() => _PadPageState();
 }
@@ -260,7 +269,7 @@ class _PadPageState extends State<PadPage> {
   @override
   void dispose() {
     _sub?.cancel();
-    r.close();
+    if (widget.ownsRemote) r.close();
     _txt.dispose();
     _focus.dispose();
     super.dispose();
@@ -383,6 +392,15 @@ class _PadPageState extends State<PadPage> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('متصل'),
+        actions: [
+          if (widget.ownsRemote)
+            IconButton(
+            icon: const Icon(Icons.tv),
+            tooltip: 'التحكم بالتلفزيون',
+            onPressed: () => Navigator.of(context)
+                .push(MaterialPageRoute(builder: (_) => TvPage(remote: r))),
+          ),
+        ],
         leading: IconButton(
           icon: const Icon(Icons.link_off),
           tooltip: 'قطع الاتصال',
@@ -474,6 +492,456 @@ class _PadPageState extends State<PadPage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+
+/// ---------------- التحكم بشاشة Android TV ----------------
+enum TvStage { scanning, list, connecting, needCode, ready }
+
+class HoldButton extends StatefulWidget {
+  final Widget child;
+  final VoidCallback onTrigger;
+  final bool repeat;
+  final double size;
+  const HoldButton({
+    super.key,
+    required this.child,
+    required this.onTrigger,
+    this.repeat = false,
+    this.size = 64,
+  });
+  @override
+  State<HoldButton> createState() => _HoldButtonState();
+}
+
+class _HoldButtonState extends State<HoldButton> {
+  Timer? _t;
+  bool _down = false;
+
+  void _press() {
+    setState(() => _down = true);
+    HapticFeedback.selectionClick();
+    widget.onTrigger();
+    if (widget.repeat) {
+      _t = Timer(const Duration(milliseconds: 400), () {
+        _t = Timer.periodic(
+            const Duration(milliseconds: 120), (_) => widget.onTrigger());
+      });
+    }
+  }
+
+  void _release() {
+    _t?.cancel();
+    _t = null;
+    if (mounted) setState(() => _down = false);
+  }
+
+  @override
+  void dispose() {
+    _t?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final fg = _down ? cs.onPrimary : cs.onSurface;
+    return Listener(
+      onPointerDown: (_) => _press(),
+      onPointerUp: (_) => _release(),
+      onPointerCancel: (_) => _release(),
+      child: Container(
+        width: widget.size,
+        height: widget.size,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: _down ? cs.primary : cs.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(widget.size / 3),
+        ),
+        child: IconTheme(
+          data: IconThemeData(color: fg),
+          child: DefaultTextStyle(
+            style: TextStyle(color: fg, fontWeight: FontWeight.w600),
+            child: widget.child,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class TvPage extends StatefulWidget {
+  final Remote remote;
+  final bool direct; // true = متصل مباشرة ببرنامج التلفزيون
+  const TvPage({super.key, required this.remote, this.direct = false});
+  @override
+  State<TvPage> createState() => _TvPageState();
+}
+
+class _TvPageState extends State<TvPage> {
+  Remote get r => widget.remote;
+  TvStage _stage = TvStage.scanning;
+  List<Map<String, dynamic>> _tvs = [];
+  String? _msg;
+  StreamSubscription? _sub;
+  final _ip = TextEditingController();
+  final _code = TextEditingController();
+  final _txt = TextEditingController();
+  String _prev = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = r.stream?.listen(_onMsg, onDone: () {
+      if (mounted && widget.direct) Navigator.of(context).maybePop();
+    });
+    if (widget.direct) {
+      _stage = TvStage.ready;
+    } else {
+      _init();
+    }
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    if (widget.direct) r.close();
+    _ip.dispose();
+    _code.dispose();
+    _txt.dispose();
+    super.dispose();
+  }
+
+  Future<void> _init() async {
+    final last = (await SharedPreferences.getInstance()).getString('tv_ip');
+    if (!mounted) return;
+    if (last != null && last.isNotEmpty) {
+      _ip.text = last;
+      _connect(last); // آخر تلفزيون استخدمته: اتصل مباشرة
+    } else {
+      _scan();
+    }
+  }
+
+  void _scan() {
+    setState(() {
+      _stage = TvStage.scanning;
+      _msg = null;
+    });
+    r.send({'t': 'tv_scan'});
+  }
+
+  Future<void> _connect(String ip) async {
+    final host = ip.trim();
+    if (host.isEmpty) return;
+    (await SharedPreferences.getInstance()).setString('tv_ip', host);
+    if (!mounted) return;
+    setState(() {
+      _stage = TvStage.connecting;
+      _msg = null;
+    });
+    r.send({'t': 'tv_connect', 'host': host});
+  }
+
+  void _onMsg(dynamic raw) {
+    Map<String, dynamic> m;
+    try {
+      m = Map<String, dynamic>.from(jsonDecode(raw as String));
+    } catch (_) {
+      return;
+    }
+    if (!mounted) return;
+    final t = m['t'];
+    if (t == 'tv_list') {
+      setState(() {
+        _tvs = (m['tvs'] as List)
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+        _stage = TvStage.list;
+      });
+    } else if (t == 'tv_state') {
+      final s = m['state'];
+      setState(() {
+        if (s == 'connected') {
+          _stage = TvStage.ready;
+        } else if (s == 'need_code') {
+          _stage = TvStage.needCode;
+          _msg = m['msg'] as String?;
+          _code.clear();
+        } else {
+          _stage = TvStage.list;
+          _msg = m['msg'] as String? ?? 'حدث خطأ';
+        }
+      });
+    }
+  }
+
+  void _key(String k) => r.send({'t': 'tv_key', 'k': k});
+
+  Widget _k(Widget child, String k, {bool repeat = false, double size = 64}) =>
+      HoldButton(
+        size: size,
+        repeat: repeat,
+        onTrigger: () => _key(k),
+        child: child,
+      );
+
+  Widget _center(String text) => Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircularProgressIndicator(),
+            const SizedBox(height: 16),
+            Text(text),
+          ],
+        ),
+      );
+
+  Widget _listView() => ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          if (_msg != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Text(_msg!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+            ),
+          if (_tvs.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: Text(
+                'لم أجد تلفزيون. تأكد أنه شغّال وعلى نفس الواي فاي، أو اكتب عنوانه (IP) أدناه.',
+                textAlign: TextAlign.center,
+              ),
+            ),
+          for (final tv in _tvs)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.tv),
+                title: Text('${tv['name']}'),
+                subtitle: Text('${tv['ip']}', textDirection: TextDirection.ltr),
+                onTap: () {
+                  _ip.text = '${tv['ip']}';
+                  _connect('${tv['ip']}');
+                },
+              ),
+            ),
+          const SizedBox(height: 8),
+          TextButton.icon(
+              onPressed: _scan,
+              icon: const Icon(Icons.refresh),
+              label: const Text('بحث مرة أخرى')),
+          const SizedBox(height: 16),
+          TextField(
+            controller: _ip,
+            keyboardType: TextInputType.number,
+            textDirection: TextDirection.ltr,
+            decoration: const InputDecoration(
+              border: OutlineInputBorder(),
+              labelText: 'عنوان التلفزيون (IP)',
+              hintText: '192.168.1.20',
+            ),
+            onSubmitted: _connect,
+          ),
+          const SizedBox(height: 8),
+          FilledButton(
+              onPressed: () => _connect(_ip.text), child: const Text('اتصال')),
+        ],
+      );
+
+  Widget _codeView() => Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Icon(Icons.tv, size: 48),
+            const SizedBox(height: 12),
+            const Text(
+              'اكتب الكود الظاهر الآن على شاشة التلفزيون (مرة واحدة فقط).',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _code,
+              autofocus: true,
+              maxLength: 6,
+              textCapitalization: TextCapitalization.characters,
+              textAlign: TextAlign.center,
+              textDirection: TextDirection.ltr,
+              style: const TextStyle(fontSize: 28, letterSpacing: 6),
+              decoration: InputDecoration(
+                border: const OutlineInputBorder(),
+                errorText: _msg,
+              ),
+              onSubmitted: _sendCode,
+            ),
+            const SizedBox(height: 8),
+            FilledButton(
+                onPressed: () => _sendCode(_code.text),
+                child: const Text('تأكيد')),
+          ],
+        ),
+      );
+
+  void _sendCode(String c) {
+    if (c.trim().isEmpty) return;
+    setState(() {
+      _stage = TvStage.connecting;
+      _msg = null;
+    });
+    r.send({'t': 'tv_code', 'code': c.trim()});
+  }
+
+  void _onText(String cur) {
+    if (cur.length > _prev.length && cur.startsWith(_prev)) {
+      r.send({'t': 'tv_text', 's': cur.substring(_prev.length)});
+    } else if (cur.length < _prev.length) {
+      for (var i = 0; i < _prev.length - cur.length; i++) {
+        _key('DEL');
+      }
+    } else if (cur != _prev) {
+      r.send({'t': 'tv_text', 's': cur});
+    }
+    _prev = cur;
+    if (cur.length > 40) {
+      _txt.clear();
+      _prev = '';
+    }
+  }
+
+  Widget _remoteView() {
+    const gap = SizedBox(width: 10, height: 10);
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        // أزرار الاتجاهات
+        Center(child: _k(const Icon(Icons.keyboard_arrow_up, size: 34), 'UP', repeat: true, size: 72)),
+        gap,
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          textDirection: TextDirection.ltr,
+          children: [
+            _k(const Icon(Icons.keyboard_arrow_left, size: 34), 'LEFT', repeat: true, size: 72),
+            const SizedBox(width: 10),
+            _k(const Text('OK', style: TextStyle(fontSize: 18)), 'OK', size: 84),
+            const SizedBox(width: 10),
+            _k(const Icon(Icons.keyboard_arrow_right, size: 34), 'RIGHT', repeat: true, size: 72),
+          ],
+        ),
+        gap,
+        Center(child: _k(const Icon(Icons.keyboard_arrow_down, size: 34), 'DOWN', repeat: true, size: 72)),
+        const SizedBox(height: 18),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          textDirection: TextDirection.ltr,
+          children: [
+            _k(const Icon(Icons.arrow_back), 'BACK'),
+            _k(const Icon(Icons.home_outlined), 'HOME'),
+            _k(const Icon(Icons.menu), 'MENU'),
+            _k(const Icon(Icons.power_settings_new), 'POWER'),
+          ],
+        ),
+        const SizedBox(height: 14),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          textDirection: TextDirection.ltr,
+          children: [
+            _k(const Icon(Icons.volume_down), 'VOLDOWN', repeat: true),
+            _k(const Icon(Icons.volume_off), 'MUTE'),
+            _k(const Icon(Icons.volume_up), 'VOLUP', repeat: true),
+          ],
+        ),
+        const SizedBox(height: 14),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          textDirection: TextDirection.ltr,
+          children: [
+            _k(const Icon(Icons.skip_previous), 'PREV'),
+            _k(const Icon(Icons.play_arrow), 'PLAY'),
+            _k(const Icon(Icons.skip_next), 'NEXT'),
+          ],
+        ),
+        const SizedBox(height: 14),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            FilledButton.tonal(
+              onPressed: () =>
+                  r.send({'t': 'tv_app', 'link': 'https://www.youtube.com'}),
+              child: const Text('YouTube'),
+            ),
+            const SizedBox(width: 10),
+            FilledButton.tonal(
+              onPressed: () =>
+                  r.send({'t': 'tv_app', 'link': 'https://www.netflix.com'}),
+              child: const Text('Netflix'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        TextField(
+          controller: _txt,
+          autocorrect: false,
+          enableSuggestions: false,
+          decoration: const InputDecoration(
+            border: OutlineInputBorder(),
+            hintText: 'اكتب هنا ليظهر النص في حقل البحث على التلفزيون',
+          ),
+          onChanged: _onText,
+          onSubmitted: (_) {
+            _key('ENTER');
+            _txt.clear();
+            _prev = '';
+          },
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    Widget body;
+    switch (_stage) {
+      case TvStage.scanning:
+        body = _center('جارٍ البحث عن التلفزيون…');
+        break;
+      case TvStage.connecting:
+        body = _center('جارٍ الاتصال بالتلفزيون…');
+        break;
+      case TvStage.list:
+        body = _listView();
+        break;
+      case TvStage.needCode:
+        body = _codeView();
+        break;
+      case TvStage.ready:
+        body = _remoteView();
+        break;
+    }
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('ريموت التلفزيون'),
+        actions: [
+          if (widget.direct)
+            IconButton(
+              icon: const Icon(Icons.mouse),
+              tooltip: 'ماوس (تحريك المؤشر)',
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(
+                  builder: (_) => PadPage(remote: r, ownsRemote: false))),
+            ),
+          if (_stage == TvStage.ready && !widget.direct)
+            IconButton(
+              icon: const Icon(Icons.swap_horiz),
+              tooltip: 'تغيير التلفزيون',
+              onPressed: _scan,
+            ),
+        ],
+      ),
+      body: SafeArea(child: body),
     );
   }
 }
