@@ -64,6 +64,12 @@ class MainActivity : Activity() {
             }
         }
         root.addView(btn)
+        val ver = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        root.addView(label("الإصدار " + ver, 14f, Color.GRAY))
         setContentView(root)
         btn.requestFocus()
     }

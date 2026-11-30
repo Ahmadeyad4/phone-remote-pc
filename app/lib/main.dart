@@ -43,6 +43,79 @@ class Remote {
   void close() => _ch?.sink.close();
 }
 
+/// ---------------- التحديث الذاتي ----------------
+const String kVersion = String.fromEnvironment('APP_VERSION', defaultValue: '0.0.0.0');
+const String kRepo =
+    String.fromEnvironment('REPO', defaultValue: 'Ahmadeyad4/phone-remote-pc');
+const MethodChannel _updateChannel = MethodChannel('pr/update');
+
+class UpdateInfo {
+  final String version, url;
+  UpdateInfo(this.version, this.url);
+}
+
+/// هل الإصدار a أحدث من b؟ (مثال: 1.2.3.5 مقابل 1.2.3.4)
+bool isNewer(String a, String b) {
+  List<int> parts(String v) =>
+      v.split('.').map((e) => int.tryParse(e.trim()) ?? 0).toList();
+  final x = parts(a), y = parts(b);
+  for (var i = 0; i < max(x.length, y.length); i++) {
+    final xi = i < x.length ? x[i] : 0;
+    final yi = i < y.length ? y[i] : 0;
+    if (xi != yi) return xi > yi;
+  }
+  return false;
+}
+
+Future<UpdateInfo?> checkUpdate() async {
+  final c = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+  try {
+    final req = await c.getUrl(Uri.parse(
+        'https://github.com/$kRepo/releases/download/latest/version.json'));
+    final res = await req.close().timeout(const Duration(seconds: 10));
+    if (res.statusCode != 200) return null;
+    final body = await res.transform(utf8.decoder).join();
+    final v = '${jsonDecode(body)['version']}';
+    if (isNewer(v, kVersion)) {
+      return UpdateInfo(v,
+          'https://github.com/$kRepo/releases/download/latest/PhoneRemote.apk');
+    }
+  } catch (_) {
+  } finally {
+    c.close();
+  }
+  return null;
+}
+
+Future<String> downloadApk(String url, void Function(double) onProgress) async {
+  final c = HttpClient();
+  try {
+    final req = await c.getUrl(Uri.parse(url));
+    final res = await req.close();
+    if (res.statusCode != 200) throw 'HTTP ${res.statusCode}';
+    final file = File('${Directory.systemTemp.path}/PhoneRemote-update.apk');
+    final sink = file.openWrite();
+    final total = res.contentLength;
+    var got = 0, lastPct = -1;
+    await for (final chunk in res) {
+      sink.add(chunk);
+      got += chunk.length;
+      if (total > 0) {
+        final pct = (got * 100 ~/ total);
+        if (pct != lastPct) {
+          lastPct = pct;
+          onProgress(got / total);
+        }
+      }
+    }
+    await sink.close();
+    if (total > 0 && got != total) throw 'التحميل ناقص';
+    return file.path;
+  } finally {
+    c.close();
+  }
+}
+
 /// ---------------- البحث التلقائي عن الابتوب ----------------
 class Laptop {
   final String ip, name, type; // type: pc أو tv
@@ -86,12 +159,82 @@ class _ConnectPageState extends State<ConnectPage> {
   List<Laptop> _laptops = [];
   bool _searching = true;
   String? _msg;
+  UpdateInfo? _update;
+  double? _progress;
+  String? _updMsg;
 
   @override
   void initState() {
     super.initState();
     _search();
+    _checkUpdate();
   }
+
+  Future<void> _checkUpdate({bool manual = false}) async {
+    final u = await checkUpdate();
+    if (!mounted) return;
+    setState(() {
+      _update = u;
+      _updMsg = null;
+    });
+    if (manual && u == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('أنت على آخر إصدار')));
+    }
+  }
+
+  Future<void> _doUpdate() async {
+    final u = _update;
+    if (u == null) return;
+    setState(() {
+      _progress = 0;
+      _updMsg = null;
+    });
+    try {
+      final path = await downloadApk(u.url, (p) {
+        if (mounted) setState(() => _progress = p);
+      });
+      final r = await _updateChannel.invokeMethod<String>('install', {'path': path});
+      if (!mounted) return;
+      setState(() {
+        _progress = null;
+        _updMsg = r == 'need_permission'
+            ? 'اسمح لهذا التطبيق بتثبيت التحديثات من الإعدادات، ثم ارجع واضغط «تحديث الآن» مرة ثانية.'
+            : null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _progress = null;
+        _updMsg = 'تعذّر التحديث: $e';
+      });
+    }
+  }
+
+  Widget _updateCard() => Card(
+        color: Theme.of(context).colorScheme.primaryContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('يوجد تحديث جديد: ${_update!.version}',
+                  textAlign: TextAlign.center),
+              const SizedBox(height: 8),
+              if (_progress != null)
+                LinearProgressIndicator(value: _progress)
+              else
+                FilledButton(
+                    onPressed: _doUpdate, child: const Text('تحديث الآن')),
+              if (_updMsg != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(_updMsg!, textAlign: TextAlign.center),
+                ),
+            ],
+          ),
+        ),
+      );
 
   Future<void> _search() async {
     setState(() {
@@ -179,10 +322,11 @@ class _ConnectPageState extends State<ConnectPage> {
         body: SafeArea(
           child: Padding(
             padding: const EdgeInsets.all(24),
-            child: Column(
+            child: Center(child: SingleChildScrollView(child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (_update != null) _updateCard(),
                 const Icon(Icons.touch_app_rounded, size: 56),
                 const SizedBox(height: 16),
                 Text('ريموت الابتوب',
@@ -220,8 +364,15 @@ class _ConnectPageState extends State<ConnectPage> {
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Theme.of(context).colorScheme.error)),
                 ],
+                const SizedBox(height: 24),
+                Text('الإصدار $kVersion',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Theme.of(context).colorScheme.outline)),
+                TextButton(
+                    onPressed: () => _checkUpdate(manual: true),
+                    child: const Text('التحقق من التحديثات')),
               ],
-            ),
+            ))),
           ),
         ),
       );
