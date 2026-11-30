@@ -24,6 +24,8 @@ jobs:
         run: |
           flutter create --platforms=android --org com.phoneremote --project-name phone_remote build_app
           cp app/lib/main.dart build_app/lib/main.dart
+          cp -r app/icons/. build_app/android/app/src/main/res/
+          sed -i 's|android:label="[^"]*"|android:label="Phone Remote"|' build_app/android/app/src/main/AndroidManifest.xml
           cd build_app
           flutter pub add web_socket_channel shared_preferences
           sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application android:usesCleartextTraffic="true"|' android/app/src/main/AndroidManifest.xml
@@ -45,7 +47,7 @@ jobs:
         run: |
           pip install aiohttp pynput qrcode pillow pystray androidtvremote2 zeroconf pyinstaller
           cd server
-          pyinstaller --onefile --noconsole --name PhoneRemote --add-data "index.html;." --collect-submodules pynput --collect-submodules pystray --collect-all androidtvremote2 --collect-submodules zeroconf --hidden-import cryptography --hidden-import aiofiles server.py
+          pyinstaller --onefile --noconsole --name PhoneRemote --icon icon.ico --add-data "index.html;." --add-data "icon.png;." --collect-submodules pynput --collect-submodules pystray --collect-all androidtvremote2 --collect-submodules zeroconf --hidden-import cryptography --hidden-import aiofiles server.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
