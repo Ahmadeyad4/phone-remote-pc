@@ -624,7 +624,10 @@ class _ConnectPageState extends State<ConnectPage> {
                   const SizedBox(height: 14),
                   FilledButton.tonalIcon(
                     style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 22)),
-                    onPressed: _openTvDirect,
+                    onPressed: () {
+                      setState(() => _mode = 'tv');
+                      _search();
+                    },
                     icon: const Icon(Icons.tv),
                     label: const Text('ربط الشاشة', style: TextStyle(fontSize: 18)),
                   ),
@@ -640,7 +643,7 @@ class _ConnectPageState extends State<ConnectPage> {
                 if (_searching) ...[
                   const Center(child: CircularProgressIndicator()),
                   const SizedBox(height: 16),
-                  const Text('جارٍ البحث عن الابتوب…', textAlign: TextAlign.center),
+                  Text(_mode == 'tv' ? 'جارٍ البحث عن الشاشة…' : 'جارٍ البحث عن الابتوب…', textAlign: TextAlign.center),
                 ] else if (_laptops.isEmpty) ...[
                   Text(
                     _mode == 'tv'
@@ -679,6 +682,14 @@ class _ConnectPageState extends State<ConnectPage> {
                   ),
                   const SizedBox(height: 8),
                   OutlinedButton(onPressed: _openManual, child: const Text('اتصال بهذا العنوان')),
+                  if (_mode == 'tv') ...[
+                    const SizedBox(height: 8),
+                    TextButton.icon(
+                      onPressed: _openTvDirect,
+                      icon: const Icon(Icons.tv),
+                      label: const Text('ريموت أندرويد تي في العادي (بدون ماوس)'),
+                    ),
+                  ],
                 ],
                 if (_msg != null) ...[
                   const SizedBox(height: 12),
