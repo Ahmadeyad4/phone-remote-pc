@@ -2,10 +2,16 @@
 Phone Remote - الابتوب يعرض نافذة فيها QR وكود، والهاتف يتصل تلقائياً.
 المتطلبات:  pip install aiohttp pynput qrcode pillow
 """
-import asyncio, json, os, queue, secrets, socket, sys, threading, time, tkinter as tk
+import asyncio, json, os, queue, secrets, socket, subprocess, sys, tempfile, threading, time, tkinter as tk
+import urllib.request
 from aiohttp import web, WSMsgType
 from pynput.mouse import Controller as Mouse, Button
 from pynput.keyboard import Controller as Keyboard, Key
+
+try:  # يُنشأ تلقائياً أثناء البناء على GitHub (رقم الإصدار + اسم المستودع)
+    from _appversion import VERSION, REPO
+except Exception:
+    VERSION, REPO = "0.0.0.0", "Ahmadeyad4/phone-remote-pc"
 
 PORT, DISCOVERY_PORT = 8765, 8766
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -303,6 +309,102 @@ def autostart_set(on):
                 pass
 
 
+# ---------------- التحديث الذاتي ----------------
+REL = f"https://github.com/{REPO}/releases/download/latest/"
+upd = {"version": None, "busy": False}  # version = إصدار جديد متوفر
+upd_q = queue.Queue()  # نتائج الفحص والتنزيل من الخيوط إلى النافذة
+
+
+def is_newer(a, b):
+    def parts(v):
+        out = []
+        for x in str(v).split("."):
+            try:
+                out.append(int(x.strip()))
+            except ValueError:
+                out.append(0)
+        return out
+    x, y = parts(a), parts(b)
+    n = max(len(x), len(y))
+    x += [0] * (n - len(x))
+    y += [0] * (n - len(y))
+    return x > y
+
+
+def can_self_update():
+    """التحديث الذاتي يعمل فقط من ملف PhoneRemote.exe (وليس من server.py مباشرة)."""
+    return sys.platform == "win32" and getattr(sys, "frozen", False) and VERSION != "0.0.0.0"
+
+
+def _open(url, timeout):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "PhoneRemote"}), timeout=timeout)
+
+
+def fetch_latest():
+    """أحدث إصدار منشور، أو None إذا تعذّر الفحص."""
+    try:
+        with _open(REL + "version.json", 10) as r:
+            return str(json.loads(r.read().decode("utf-8"))["version"])
+    except Exception:
+        return None
+
+
+def download_update(on_progress):
+    exe = sys.executable
+    new = exe + ".new"
+    with _open(REL + "PhoneRemote.exe", 30) as r, open(new, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        got, last = 0, -1
+        while True:
+            chunk = r.read(64 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            got += len(chunk)
+            if total:
+                pct = got * 100 // total
+                if pct != last:
+                    last = pct
+                    on_progress(pct)
+    if (total and got != total) or got < 1_000_000:
+        try:
+            os.remove(new)
+        except Exception:
+            pass
+        raise RuntimeError("التنزيل ناقص")
+    return new
+
+
+def apply_update(new):
+    """يشغّل سكربت صغير ينتظر إغلاق البرنامج، يبدّل الملف، ثم يشغّل النسخة الجديدة."""
+    exe = sys.executable
+    bat = os.path.join(tempfile.gettempdir(), "phone_remote_update.bat")
+    script = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "set /a n=0\r\n"
+        ":retry\r\n"
+        "ping -n 2 127.0.0.1 >nul\r\n"
+        f'move /y "{new}" "{exe}" >nul 2>&1\r\n'
+        "if not errorlevel 1 goto done\r\n"
+        "set /a n+=1\r\n"
+        "if %n% LSS 30 goto retry\r\n"
+        "goto end\r\n"
+        ":done\r\n"
+        f'start "" "{exe}"\r\n'
+        ":end\r\n"
+        'del "%~f0"\r\n'
+    )
+    with open(bat, "w", encoding="utf-8", newline="") as f:
+        f.write(script)
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+    subprocess.Popen(
+        ["cmd", "/c", bat], env=env, cwd=tempfile.gettempdir(), close_fds=True,
+        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    os._exit(0)
+
+
 ui_q = queue.Queue()  # أوامر قادمة من أيقونة الشريط إلى النافذة
 
 
@@ -325,6 +427,7 @@ def start_tray():
         import pystray
         menu = pystray.Menu(
             pystray.MenuItem("فتح النافذة (QR والكود)", lambda: ui_q.put("show"), default=True),
+            pystray.MenuItem("تحديث الآن", lambda: ui_q.put("update"), visible=lambda item: bool(upd["version"])),
             pystray.MenuItem("إيقاف", lambda: ui_q.put("quit")),
         )
         icon = pystray.Icon("PhoneRemote", tray_image(), "Phone Remote", menu)
@@ -385,6 +488,85 @@ def main():
 
     tray = start_tray()
 
+    # ---- التحديث الذاتي ----
+    tk.Label(root, text=f"الإصدار {VERSION}", font=("Segoe UI", 10), fg="#888").pack()
+    upd_msg = tk.Label(root, text="", font=("Segoe UI", 11), wraplength=300)
+    upd_btn = tk.Button(root, text="فحص التحديثات")
+    updating = can_self_update()
+    if updating:
+        upd_btn.pack(pady=(6, 0))
+        upd_msg.pack()
+
+    def start_check(manual=False):
+        if upd["busy"]:
+            return
+        upd["busy"] = True
+        if manual:
+            upd_msg.config(text="جاري الفحص…", fg="#888")
+
+        def work():
+            upd_q.put(("checked", fetch_latest(), manual))
+        threading.Thread(target=work, daemon=True).start()
+
+    def do_update():
+        if upd["busy"] or not upd["version"]:
+            return
+        upd["busy"] = True
+        upd_msg.config(text="جاري التنزيل 0%", fg="#888")
+
+        def work():
+            try:
+                new = download_update(lambda p: upd_q.put(("progress", p)))
+                upd_q.put(("ready", new))
+            except Exception as e:
+                upd_q.put(("error", str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_upd_click():
+        if upd["version"]:
+            do_update()
+        else:
+            start_check(True)
+
+    upd_btn.config(command=on_upd_click)
+
+    def handle_upd(ev):
+        kind = ev[0]
+        if kind == "checked":
+            _, v, manual = ev
+            upd["busy"] = False
+            if v and is_newer(v, VERSION):
+                first = upd["version"] != v
+                upd["version"] = v
+                upd_btn.config(text=f"تحديث الآن إلى {v}")
+                upd_msg.config(text="يوجد تحديث جديد", fg="#1a9d55")
+                if first and tray:
+                    try:
+                        tray.notify("افتح Phone Remote واضغط «تحديث الآن»", "يوجد تحديث جديد")
+                    except Exception:
+                        pass
+            elif manual:
+                upd_msg.config(text="تعذّر الفحص، تأكد من الإنترنت" if v is None else "أنت على آخر إصدار", fg="#888")
+            else:
+                upd_msg.config(text="")
+        elif kind == "progress":
+            upd_msg.config(text=f"جاري التنزيل {ev[1]}%")
+        elif kind == "ready":
+            upd_msg.config(text="جاري التثبيت وإعادة التشغيل…")
+            root.update()
+            apply_update(ev[1])
+        elif kind == "error":
+            upd["busy"] = False
+            upd_msg.config(text=f"تعذّر التحديث: {ev[1]}", fg="#c0392b")
+
+    def periodic_check():
+        if not upd["version"]:
+            start_check(False)
+        root.after(6 * 3600 * 1000, periodic_check)
+
+    if updating:
+        root.after(3000, periodic_check)
+
     def quit_app():
         if tray:
             try:
@@ -412,6 +594,15 @@ def main():
                     root.focus_force()
                 elif cmd == "quit":
                     quit_app()
+                elif cmd == "update":
+                    root.deiconify()
+                    root.lift()
+                    do_update()
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                handle_upd(upd_q.get_nowait())
         except queue.Empty:
             pass
         root.after(300, tick)
