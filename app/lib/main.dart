@@ -324,9 +324,24 @@ Future<UpdateInfo?> checkUpdate() async {
 Future<String> downloadApk(String url, void Function(double) onProgress) async {
   final c = HttpClient();
   try {
-    final req = await c.getUrl(Uri.parse(url));
-    final res = await req.close();
-    if (res.statusCode != 200) throw 'HTTP ${res.statusCode}';
+    // أحياناً يكون الملف قيد الرفع على GitHub فيرجع 404 لحظياً، فنعيد المحاولة
+    HttpClientResponse? ok;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final req = await c.getUrl(Uri.parse(url));
+      final r = await req.close();
+      if (r.statusCode == 200) {
+        ok = r;
+        break;
+      }
+      await r.drain<void>();
+      if (r.statusCode != 404 || attempt == 2) {
+        throw r.statusCode == 404
+            ? 'HTTP 404 (الملف لسا ينرفع، جرّب بعد دقيقة)'
+            : 'HTTP ${r.statusCode}';
+      }
+      await Future.delayed(const Duration(seconds: 4));
+    }
+    final res = ok!;
     final file = File('${Directory.systemTemp.path}/PhoneRemote-update.apk');
     final sink = file.openWrite();
     final total = res.contentLength;
