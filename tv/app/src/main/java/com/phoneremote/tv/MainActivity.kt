@@ -17,6 +17,10 @@ import java.net.NetworkInterface
 class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var ipView: TextView
+    private lateinit var updBtn: Button
+    private lateinit var updMsg: TextView
+    private var newVersion: String? = null
+    private var busy = false
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() {
@@ -64,14 +68,90 @@ class MainActivity : Activity() {
             }
         }
         root.addView(btn)
-        val ver = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
-        } catch (e: Exception) {
-            ""
-        }
-        root.addView(label("الإصدار " + ver, 14f, Color.GRAY))
+
+        updBtn = Button(this)
+        updBtn.text = "فحص التحديثات"
+        updBtn.setOnClickListener { onUpdateClick() }
+        root.addView(updBtn)
+        updMsg = label("", 16f, Color.LTGRAY)
+        root.addView(updMsg)
+
+        root.addView(label("الإصدار " + curVersion(), 14f, Color.GRAY))
         setContentView(root)
         btn.requestFocus()
+        checkUpdate(false)
+    }
+
+    private fun curVersion(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+    } catch (e: Exception) {
+        ""
+    }
+
+    private fun onUpdateClick() {
+        if (busy) return
+        if (newVersion != null) doUpdate() else checkUpdate(true)
+    }
+
+    private fun checkUpdate(manual: Boolean) {
+        if (busy) return
+        busy = true
+        if (manual) updMsg.text = "جاري الفحص…"
+        Thread {
+            val v = try {
+                Updater.latest()
+            } catch (e: Exception) {
+                null
+            }
+            runOnUiThread {
+                busy = false
+                if (v != null && Updater.isNewer(v, curVersion())) {
+                    newVersion = v
+                    updBtn.text = "تحديث الآن إلى $v"
+                    updMsg.text = "يوجد تحديث جديد"
+                    updMsg.setTextColor(Color.parseColor("#4CC38A"))
+                    updBtn.requestFocus()
+                } else if (manual) {
+                    updMsg.setTextColor(Color.LTGRAY)
+                    updMsg.text = if (v == null) "تعذّر الفحص، تأكد من الإنترنت" else "أنت على آخر إصدار"
+                } else {
+                    updMsg.text = ""
+                }
+            }
+        }.start()
+    }
+
+    private fun doUpdate() {
+        busy = true
+        updMsg.setTextColor(Color.LTGRAY)
+        updMsg.text = "جاري التنزيل 0%"
+        Thread {
+            try {
+                val apk = Updater.download(this) { p ->
+                    runOnUiThread { updMsg.text = "جاري التنزيل $p%" }
+                }
+                runOnUiThread {
+                    busy = false
+                    val r = try {
+                        Updater.install(this, apk)
+                    } catch (e: Exception) {
+                        "error: " + e.message
+                    }
+                    updMsg.text = when {
+                        r == "need_permission" ->
+                            "اسمح لهذا التطبيق بتثبيت التحديثات، ثم ارجع واضغط «تحديث» مرة ثانية"
+                        r.startsWith("error") -> "تعذّر التثبيت: $r"
+                        else -> "اضغط «تثبيت» في الشاشة التي ظهرت"
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    busy = false
+                    updMsg.setTextColor(Color.parseColor("#E5645B"))
+                    updMsg.text = "تعذّر التحديث: " + (e.message ?: "")
+                }
+            }
+        }.start()
     }
 
     override fun onResume() {
