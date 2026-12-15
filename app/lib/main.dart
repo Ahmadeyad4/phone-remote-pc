@@ -138,9 +138,21 @@ Future<List<Laptop>> discoverLaptops() async {
               '${m['type'] ?? 'pc'}');
     } catch (_) {}
   });
+  final targets = <String>{'255.255.255.255'};
+  try {
+    for (final ni in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+      for (final a in ni.addresses) {
+        final p = a.address.split('.');
+        if (p.length == 4 && !a.isLoopback) targets.add('${p[0]}.${p[1]}.${p[2]}.255');
+      }
+    }
+  } catch (_) {}
   for (var i = 0; i < 3; i++) {
-    sock.send(utf8.encode('PHONE_REMOTE_DISCOVER'),
-        InternetAddress('255.255.255.255'), 8766);
+    for (final t in targets) {
+      try {
+        sock.send(utf8.encode('PHONE_REMOTE_DISCOVER'), InternetAddress(t), 8766);
+      } catch (_) {}
+    }
     await Future.delayed(const Duration(milliseconds: 500));
   }
   await Future.delayed(const Duration(milliseconds: 500));
@@ -257,6 +269,31 @@ class _ConnectPageState extends State<ConnectPage> {
     if (pin != null && mounted) _open(found.first);
   }
 
+  final _manualIp = TextEditingController();
+
+  Future<void> _openManual() async {
+    final ip = _manualIp.text.trim();
+    if (ip.isEmpty) return;
+    var type = 'tv';
+    try {
+      final sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      final c = Completer<String?>();
+      sock.listen((ev) {
+        if (ev != RawSocketEvent.read) return;
+        final d = sock.receive();
+        if (d == null || c.isCompleted) return;
+        try {
+          c.complete('${jsonDecode(utf8.decode(d.data))['type'] ?? 'pc'}');
+        } catch (_) {}
+      });
+      sock.send(utf8.encode('PHONE_REMOTE_DISCOVER'), InternetAddress(ip), 8766);
+      final r = await c.future.timeout(const Duration(milliseconds: 1500), onTimeout: () => null);
+      sock.close();
+      if (r != null) type = r;
+    } catch (_) {}
+    await _open(Laptop(ip, ip, 8765, type));
+  }
+
   Future<String?> _askPin({bool wrong = false}) {
     final c = TextEditingController();
     return showDialog<String>(
@@ -357,6 +394,22 @@ class _ConnectPageState extends State<ConnectPage> {
                       ),
                     ),
                   TextButton(onPressed: _search, child: const Text('تحديث')),
+                ],
+                if (!_searching) ...[
+                  const SizedBox(height: 20),
+                  const Text('أو اكتب عنوان IP يدوياً (يظهر على شاشة التلفزيون):',
+                      textAlign: TextAlign.center),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _manualIp,
+                    keyboardType: TextInputType.number,
+                    textDirection: TextDirection.ltr,
+                    decoration: const InputDecoration(
+                        hintText: '192.168.1.50', border: OutlineInputBorder()),
+                    onSubmitted: (_) => _openManual(),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton(onPressed: _openManual, child: const Text('اتصال بهذا العنوان')),
                 ],
                 if (_msg != null) ...[
                   const SizedBox(height: 12),
