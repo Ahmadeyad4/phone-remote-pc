@@ -59,7 +59,12 @@ class MainActivity : FlutterActivity() {
                     return@setMethodCallHandler
                 }
                 try {
-                    val uri = FileProvider.getUriForFile(this, packageName + ".fileprovider", File(path))
+                    val src = File(path)
+                    val apk = File(cacheDir, "PhoneRemote-update.apk")
+                    if (src.canonicalPath != apk.canonicalPath) {
+                        src.copyTo(apk, overwrite = true)
+                    }
+                    val uri = FileProvider.getUriForFile(this, packageName + ".fileprovider", apk)
                     val i = Intent(Intent.ACTION_VIEW)
                     i.setDataAndType(uri, "application/vnd.android.package-archive")
                     i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
