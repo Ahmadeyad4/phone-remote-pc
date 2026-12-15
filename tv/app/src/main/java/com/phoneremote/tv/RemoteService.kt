@@ -297,16 +297,29 @@ class RemoteService : AccessibilityService() {
         dispatchGesture(g, cb, null)
     }
 
-    /** أعمق عنصر قابل للنقر تحت المؤشر (يعمل حتى لو التلفزيون يتجاهل لمسات dispatchGesture) */
-    private fun clickableAt(x: Int, y: Int): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+    private fun hasClick(n: AccessibilityNodeInfo): Boolean {
+        if (!n.isEnabled || !n.isVisibleToUser) return false
+        if (n.isClickable) return true
+        return n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+    }
+
+    /** أصغر عنصر قابل للنقر يحتوي النقطة (x,y) */
+    private fun findClickable(root: AccessibilityNodeInfo, x: Int, y: Int): AccessibilityNodeInfo? {
         var best: AccessibilityNodeInfo? = null
+        var bestArea = Long.MAX_VALUE
+        var count = 0
         val rect = Rect()
         fun walk(n: AccessibilityNodeInfo, depth: Int) {
-            if (depth > 60) return
+            if (depth > 80 || count > 4000) return
+            count++
             n.getBoundsInScreen(rect)
-            if (!rect.contains(x, y)) return
-            if (n.isClickable && n.isEnabled) best = n
+            if (rect.contains(x, y) && hasClick(n)) {
+                val area = rect.width().toLong() * rect.height().toLong()
+                if (area <= bestArea) {
+                    best = n
+                    bestArea = area
+                }
+            }
             for (i in 0 until n.childCount) {
                 val c = n.getChild(i) ?: continue
                 walk(c, depth + 1)
@@ -316,9 +329,43 @@ class RemoteService : AccessibilityService() {
         return best
     }
 
+    /** يجرّب النقر على العنصر ثم آباءه */
+    private fun performClick(n: AccessibilityNodeInfo?): Boolean {
+        var cur = n
+        var i = 0
+        while (cur != null && i < 8) {
+            if (cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            cur = cur.parent
+            i++
+        }
+        return false
+    }
+
+    private fun allRoots(): List<AccessibilityNodeInfo> {
+        val list = ArrayList<AccessibilityNodeInfo>()
+        try {
+            val ws = windows
+            if (ws != null) {
+                for (w in ws.sortedByDescending { it.layer }) {
+                    val r = w.root
+                    if (r != null) list.add(r)
+                }
+            }
+        } catch (e: Exception) {}
+        if (list.isEmpty()) {
+            val r = rootInActiveWindow
+            if (r != null) list.add(r)
+        }
+        return list
+    }
+
     private fun tap() {
-        val n = clickableAt(cx.toInt(), cy.toInt())
-        if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
+        val x = cx.toInt()
+        val y = cy.toInt()
+        for (root in allRoots()) {
+            val n = findClickable(root, x, y)
+            if (n != null && performClick(n)) return
+        }
         gesture(cx, cy, cx, cy, 50)
     }
 
@@ -384,15 +431,33 @@ class RemoteService : AccessibilityService() {
             "LEFT" -> View.FOCUS_LEFT
             else -> View.FOCUS_RIGHT
         }
-        val next = focusedNode()?.focusSearch(dir)
-        if (next != null && next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) return
-        // بديل أخير: حرّك المؤشر
-        when (k) {
-            "UP" -> moveCursor(0f, -80f)
-            "DOWN" -> moveCursor(0f, 80f)
-            "LEFT" -> moveCursor(-80f, 0f)
-            else -> moveCursor(80f, 0f)
+        val cur = focusedNode()
+        if (cur != null) {
+            val next = cur.focusSearch(dir)
+            if (next != null) next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        } else {
+            firstFocusable()?.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         }
+    }
+
+    private fun firstFocusable(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        var found: AccessibilityNodeInfo? = null
+        var count = 0
+        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+            if (found != null || depth > 80 || count > 4000) return
+            count++
+            if (n.isFocusable && n.isEnabled && n.isVisibleToUser) {
+                found = n
+                return
+            }
+            for (i in 0 until n.childCount) {
+                val c = n.getChild(i) ?: continue
+                walk(c, depth + 1)
+            }
+        }
+        try { walk(root, 0) } catch (e: Exception) {}
+        return found
     }
 
     private fun select(ime: Boolean) {
@@ -405,9 +470,7 @@ class RemoteService : AccessibilityService() {
             if (input.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) return
         }
         if (Build.VERSION.SDK_INT >= 33 && performGlobalAction(GLOBAL_ACTION_DPAD_CENTER)) return
-        if (input != null && input.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
-        showCursor()
-        tap()
+        if (performClick(input)) return
     }
 
     // ---------------- الكتابة ----------------
