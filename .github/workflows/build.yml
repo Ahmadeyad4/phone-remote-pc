@@ -41,7 +41,7 @@ jobs:
           cp -r app/icons/. build_app/android/app/src/main/res/
           python3 tools/patch_flutter_android.py build_app
           cd build_app
-          flutter pub add web_socket_channel shared_preferences
+          flutter pub add web_socket_channel shared_preferences androidtv_direct
           flutter build apk --release \
             --build-name=${{ needs.version.outputs.full }} \
             --build-number=${{ needs.version.outputs.code }} \
