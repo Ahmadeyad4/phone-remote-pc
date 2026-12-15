@@ -122,7 +122,9 @@ jobs:
           merge-multiple: true
       - name: version.json
         run: |
-          echo '{"version":"${{ needs.version.outputs.full }}"}' > out/version.json
+          mkdir -p ver
+          echo '{"version":"${{ needs.version.outputs.full }}"}' > ver/version.json
+      # أولاً نرفع ملفات APK/EXE، وبعدها فقط version.json، حتى لا يظهر «تحديث جديد» قبل جاهزية الملفات
       - uses: ncipollo/release-action@v1
         with:
           tag: latest
@@ -133,3 +135,11 @@ jobs:
           replacesArtifacts: true
           makeLatest: true
           commit: ${{ github.sha }}
+      - uses: ncipollo/release-action@v1
+        with:
+          tag: latest
+          artifacts: "ver/version.json"
+          allowUpdates: true
+          replacesArtifacts: true
+          omitBodyDuringUpdate: true
+          omitNameDuringUpdate: true
