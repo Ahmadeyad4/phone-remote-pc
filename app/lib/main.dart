@@ -1049,6 +1049,7 @@ class _TvPageState extends State<TvPage> {
   final _code = TextEditingController();
   final _txt = TextEditingController();
   String _prev = '';
+  bool _mouse = false; // false = أزرار، true = ماوس
 
   @override
   void initState() {
@@ -1361,6 +1362,31 @@ class _TvPageState extends State<TvPage> {
     );
   }
 
+  Widget _directBody() => Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: SegmentedButton<bool>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(
+                    value: false,
+                    icon: Icon(Icons.gamepad_outlined),
+                    label: Text('الأزرار')),
+                ButtonSegment(
+                    value: true,
+                    icon: Icon(Icons.mouse),
+                    label: Text('الماوس')),
+              ],
+              selected: {_mouse},
+              onSelectionChanged: (v) => setState(() => _mouse = v.first),
+            ),
+          ),
+          Expanded(
+              child: _mouse ? TvMouseView(remote: r) : _remoteView()),
+        ],
+      );
+
   @override
   Widget build(BuildContext context) {
     Widget body;
@@ -1378,20 +1404,13 @@ class _TvPageState extends State<TvPage> {
         body = _codeView();
         break;
       case TvStage.ready:
-        body = _remoteView();
+        body = widget.direct ? _directBody() : _remoteView();
         break;
     }
     return Scaffold(
       appBar: AppBar(
         title: const Text('ريموت التلفزيون'),
         actions: [
-          if (widget.direct)
-            IconButton(
-              icon: const Icon(Icons.mouse),
-              tooltip: 'ماوس (تحريك المؤشر)',
-              onPressed: () => Navigator.of(context).push(MaterialPageRoute(
-                  builder: (_) => PadPage(remote: r, ownsRemote: false))),
-            ),
           if (_stage == TvStage.ready && !widget.direct)
             IconButton(
               icon: const Icon(Icons.swap_horiz),
@@ -1403,4 +1422,231 @@ class _TvPageState extends State<TvPage> {
       body: SafeArea(child: body),
     );
   }
+}
+
+
+/// ---------------- ماوس التلفزيون: مساحة تحريك + كليك يسار/يمين + حلقة تمرير ----------------
+class TvMouseView extends StatefulWidget {
+  final Remote remote;
+  const TvMouseView({super.key, required this.remote});
+  @override
+  State<TvMouseView> createState() => _TvMouseViewState();
+}
+
+class _TvMouseViewState extends State<TvMouseView> {
+  Remote get r => widget.remote;
+
+  static const double speed = 1.8;
+  static const tapTime = Duration(milliseconds: 220);
+  static const tapSlop = 8.0;
+
+  final Map<int, Offset> _p = {};
+  DateTime _down = DateTime.now();
+  DateTime _lastTap = DateTime.fromMillisecondsSinceEpoch(0);
+  double _moved = 0, _rx = 0, _ry = 0, _scrollAcc = 0;
+  double _wheelAcc = 0, _wheelPos = 0;
+  bool _drag = false, _touching = false, _wheelOn = false;
+
+  void _onDown(PointerDownEvent e) {
+    _p[e.pointer] = e.position;
+    setState(() => _touching = true);
+    if (_p.length == 1) {
+      _down = DateTime.now();
+      _moved = 0;
+      if (DateTime.now().difference(_lastTap) < const Duration(milliseconds: 300)) {
+        _drag = true;
+        r.send({'t': 'down', 'b': 'left'});
+      }
+    }
+  }
+
+  void _onMove(PointerMoveEvent e) {
+    final prev = _p[e.pointer];
+    if (prev == null) return;
+    final d = e.position - prev;
+    _p[e.pointer] = e.position;
+    if (_p.length == 1) {
+      _moved += d.distance;
+      final accel = 1 + min(d.distance / 12, 2);
+      _rx += d.dx * speed * accel;
+      _ry += d.dy * speed * accel;
+      final ix = _rx.truncate(), iy = _ry.truncate();
+      if (ix != 0 || iy != 0) {
+        r.send({'t': 'move', 'dx': ix, 'dy': iy});
+        _rx -= ix;
+        _ry -= iy;
+      }
+    } else if (_p.length == 2) {
+      _moved += 99;
+      _scrollAcc += d.dy / 2;
+      final steps = (_scrollAcc / 6).truncate();
+      if (steps != 0) {
+        r.send({'t': 'scroll', 'dx': 0, 'dy': -steps});
+        _scrollAcc -= steps * 6;
+      }
+    }
+  }
+
+  void _onUp(PointerEvent e) {
+    final wasTwo = _p.length >= 2;
+    _p.remove(e.pointer);
+    if (_p.isNotEmpty) return;
+    setState(() => _touching = false);
+    final quick = DateTime.now().difference(_down) < tapTime && _moved < tapSlop;
+    if (_drag) {
+      r.send({'t': 'up', 'b': 'left'});
+      _drag = false;
+    } else if (quick) {
+      HapticFeedback.selectionClick();
+      r.send({'t': 'click', 'b': wasTwo ? 'right' : 'left'});
+      _lastTap = DateTime.now();
+    }
+    _scrollAcc = 0;
+    _rx = _ry = 0;
+  }
+
+  void _wheelMove(PointerMoveEvent e) {
+    _wheelAcc += e.delta.dy;
+    setState(() => _wheelPos = (_wheelPos + e.delta.dy) % 16);
+    final steps = (_wheelAcc / 8).truncate();
+    if (steps != 0) {
+      HapticFeedback.selectionClick();
+      r.send({'t': 'scroll', 'dx': 0, 'dy': -steps});
+      _wheelAcc -= steps * 8;
+    }
+  }
+
+  Widget _wheel(ColorScheme cs) => Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (_) => setState(() => _wheelOn = true),
+        onPointerMove: _wheelMove,
+        onPointerUp: (_) => setState(() {
+          _wheelOn = false;
+          _wheelAcc = 0;
+        }),
+        onPointerCancel: (_) => setState(() {
+          _wheelOn = false;
+          _wheelAcc = 0;
+        }),
+        child: Container(
+          width: 64,
+          decoration: BoxDecoration(
+            color: cs.surfaceContainerHighest,
+            borderRadius: BorderRadius.circular(32),
+            border: Border.all(
+                color: _wheelOn ? cs.primary : cs.outlineVariant, width: 1.5),
+          ),
+          child: Column(
+            children: [
+              const SizedBox(height: 10),
+              Icon(Icons.keyboard_arrow_up, color: cs.onSurfaceVariant),
+              Expanded(
+                child: ClipRect(
+                  child: CustomPaint(
+                    size: Size.infinite,
+                    painter: _WheelPainter(_wheelPos, cs.onSurfaceVariant),
+                  ),
+                ),
+              ),
+              Icon(Icons.keyboard_arrow_down, color: cs.onSurfaceVariant),
+              const SizedBox(height: 10),
+            ],
+          ),
+        ),
+      );
+
+  Widget _btn(String label, String b) => Expanded(
+        child: Listener(
+          onPointerDown: (_) {
+            HapticFeedback.selectionClick();
+            r.send({'t': 'down', 'b': b});
+          },
+          onPointerUp: (_) => r.send({'t': 'up', 'b': b}),
+          onPointerCancel: (_) => r.send({'t': 'up', 'b': b}),
+          child: Container(
+            height: 68,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.secondaryContainer,
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child: Text(label, style: const TextStyle(fontSize: 16)),
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        children: [
+          Expanded(
+            child: Row(
+              textDirection: TextDirection.ltr,
+              children: [
+                Expanded(
+                  child: Listener(
+                    behavior: HitTestBehavior.opaque,
+                    onPointerDown: _onDown,
+                    onPointerMove: _onMove,
+                    onPointerUp: _onUp,
+                    onPointerCancel: _onUp,
+                    child: Container(
+                      width: double.infinity,
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: cs.surfaceContainer,
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                            color: _touching ? cs.primary : cs.outlineVariant,
+                            width: 1.5),
+                      ),
+                      child: Text(
+                        'اسحب لتحريك المؤشر\nنقرة = كليك · نقرتان ثم سحب = سحب\nإصبعان = تمرير',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: cs.onSurfaceVariant, height: 1.6),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                _wheel(cs),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            textDirection: TextDirection.ltr,
+            children: [
+              _btn('كليك يسار', 'left'),
+              const SizedBox(width: 10),
+              _btn('كليك يمين (رجوع)', 'right'),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _WheelPainter extends CustomPainter {
+  final double pos;
+  final Color color;
+  _WheelPainter(this.pos, this.color);
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color.withOpacity(0.55)
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    for (double y = pos - 16; y < size.height; y += 16) {
+      canvas.drawLine(Offset(size.width * 0.28, y), Offset(size.width * 0.72, y), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_WheelPainter o) => o.pos != pos;
 }
