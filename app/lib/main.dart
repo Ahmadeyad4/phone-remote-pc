@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+import 'package:androidtv_direct/androidtv_direct.dart' as atv;
 
 void main() => runApp(const RemoteApp());
 
@@ -41,6 +42,239 @@ class Remote {
   Stream<dynamic>? get stream => _events;
   void send(Map<String, dynamic> m) => _ch?.sink.add(jsonEncode(m));
   void close() => _ch?.sink.close();
+}
+
+
+/// ---------------- اتصال مباشر من الهاتف بالتلفزيون (بروتوكول Android TV الرسمي) ----------------
+/// يحاكي نفس رسائل خادم الابتوب (tv_scan / tv_connect / tv_code / tv_key ...) حتى تعمل صفحة TvPage كما هي،
+/// لكن الأوامر تذهب مباشرة للتلفزيون بدون ابتوب وبدون أي تطبيق أو خدمة على التلفزيون.
+class DirectTvRemote extends Remote {
+  final StreamController<dynamic> _ctl = StreamController<dynamic>.broadcast();
+  atv.TvPairing? _pairing;
+  atv.TvRemote? _tv;
+  atv.TvClientIdentity? _id;
+  String? _host;
+  bool _closed = false;
+
+  @override
+  Stream<dynamic>? get stream => _ctl.stream;
+
+  static final Map<String, atv.TvKey> _keyMap = {
+    'UP': atv.TvKey.dpadUp,
+    'DOWN': atv.TvKey.dpadDown,
+    'LEFT': atv.TvKey.dpadLeft,
+    'RIGHT': atv.TvKey.dpadRight,
+    'OK': atv.TvKey.dpadCenter,
+    'BACK': atv.TvKey.back,
+    'HOME': atv.TvKey.home,
+    'MENU': atv.TvKey.menu,
+    'POWER': atv.TvKey.power,
+    'VOLUP': atv.TvKey.volumeUp,
+    'VOLDOWN': atv.TvKey.volumeDown,
+    'MUTE': atv.TvKey.volumeMute,
+    'PLAY': atv.TvKey.mediaPlayPause,
+    'NEXT': atv.TvKey.mediaNext,
+    'PREV': atv.TvKey.mediaPrevious,
+    'ENTER': atv.TvKey.enter,
+    'DEL': atv.TvKey.del,
+    'CHUP': atv.TvKey.channelUp,
+    'CHDOWN': atv.TvKey.channelDown,
+  };
+
+  Set<atv.TvFeature> get _features => {...atv.TvFeature.defaults, atv.TvFeature.ime};
+
+  void _emit(Map<String, dynamic> m) {
+    if (!_ctl.isClosed) _ctl.add(jsonEncode(m));
+  }
+
+  Future<atv.TvClientIdentity> _identity() async {
+    final cached = _id;
+    if (cached != null) return cached;
+    final p = await SharedPreferences.getInstance();
+    final pem = p.getString('gtv_identity');
+    if (pem != null) {
+      try {
+        final id = atv.TvClientIdentity.fromPem(pem);
+        _id = id;
+        return id;
+      } catch (_) {}
+    }
+    final id = await atv.TvClientIdentity.generate(now: DateTime.now());
+    await p.setString('gtv_identity', id.toPem());
+    _id = id;
+    return id;
+  }
+
+  String _errText(Object e) {
+    if (e is atv.TvUnreachableException || e is atv.TvTimeoutException) {
+      return 'تعذّر الوصول للتلفزيون. تأكد أنه شغّال وعلى نفس الواي فاي وأن العنوان صحيح.';
+    }
+    if (e is atv.TvNoServiceException) {
+      return 'التلفزيون لا يقبل الاتصال. شغّله بالكامل (ليس وضع الاستعداد) وجرّب مرة ثانية.';
+    }
+    if (e is atv.TvOutdatedServiceException) {
+      return 'خدمة الريموت في هذا التلفزيون قديمة ولا تدعم هذه الطريقة.';
+    }
+    return 'تعذّر الاتصال بالتلفزيون: $e';
+  }
+
+  Future<void> _open(String host, String fingerprint) async {
+    _tv = await atv.TvRemote.connect(
+      host,
+      identity: await _identity(),
+      fingerprint: fingerprint,
+      features: _features,
+    );
+  }
+
+  Future<void> _startPairing(String host) async {
+    _pairing = await atv.TvPairing.start(host,
+        identity: await _identity(), clientName: 'Phone Remote');
+    _emit({'t': 'tv_state', 'state': 'need_code'});
+  }
+
+  Future<void> _connectTo(String host) async {
+    final p = await SharedPreferences.getInstance();
+    final fp = p.getString('gtv_fp_$host');
+    if (fp != null) {
+      try {
+        await _open(host, fp);
+        _emit({'t': 'tv_state', 'state': 'connected'});
+        return;
+      } on atv.TvNotPairedException catch (_) {
+        // التلفزيون نسي هذا الهاتف: نعيد الاقتران
+      } on atv.TvWrongTvException catch (_) {
+        // جهاز آخر أخذ نفس العنوان: نعيد الاقتران
+      }
+    }
+    await _startPairing(host);
+  }
+
+  Future<void> _finishPairing(String code) async {
+    final pairing = _pairing;
+    final host = _host;
+    if (pairing == null || host == null) return;
+    try {
+      final res = await pairing.finish(code.trim().toUpperCase());
+      final p = await SharedPreferences.getInstance();
+      await p.setString('gtv_fp_$host', res.fingerprint);
+      _pairing = null;
+      await _open(host, res.fingerprint);
+      _emit({'t': 'tv_state', 'state': 'connected'});
+    } on atv.TvWrongCodeException catch (_) {
+      _emit({'t': 'tv_state', 'state': 'need_code', 'msg': 'الكود غير صحيح، جرّب مرة ثانية'});
+    } on atv.TvPairingRefusedException catch (_) {
+      await _startPairing(host);
+      _emit({
+        't': 'tv_state',
+        'state': 'need_code',
+        'msg': 'انتهت المحاولة، اكتب الكود الجديد الظاهر على الشاشة'
+      });
+    }
+  }
+
+  Future<void> _press(atv.TvKey key) async {
+    for (var i = 0; i < 2; i++) {
+      try {
+        if (_tv == null) {
+          final host = _host;
+          if (host == null || _closed) return;
+          final fp = (await SharedPreferences.getInstance()).getString('gtv_fp_$host');
+          if (fp == null) return;
+          await _open(host, fp);
+        }
+        _tv?.press(key);
+        return;
+      } catch (_) {
+        _tv = null;
+      }
+    }
+  }
+
+  atv.TvKey? _charKey(String ch) {
+    if (RegExp(r'^[a-z]$').hasMatch(ch)) return atv.TvKey.values.byName(ch);
+    if (RegExp(r'^[0-9]$').hasMatch(ch)) return atv.TvKey.values.byName('digit$ch');
+    switch (ch) {
+      case ' ':
+        return atv.TvKey.space;
+      case '.':
+        return atv.TvKey.period;
+      case ',':
+        return atv.TvKey.comma;
+      case '-':
+        return atv.TvKey.minus;
+      case '@':
+        return atv.TvKey.at;
+      case '/':
+        return atv.TvKey.slash;
+    }
+    return null;
+  }
+
+  Future<void> _text(Map<String, dynamic> m) async {
+    final all = m['all'] == null ? null : '${m['all']}';
+    final tf = _tv?.textField;
+    if (tf != null && all != null) {
+      await tf.setText(all);
+      return;
+    }
+    // لا يوجد حقل كتابة نشط: نكتب الأحرف الإنجليزية والأرقام كأزرار
+    for (final ch in '${m['s'] ?? ''}'.toLowerCase().split('')) {
+      final k = _charKey(ch);
+      if (k != null) await _press(k);
+    }
+  }
+
+  Future<void> _handle(Map<String, dynamic> m) async {
+    final t = '${m['t']}';
+    try {
+      switch (t) {
+        case 'tv_scan':
+          _emit({'t': 'tv_list', 'tvs': <dynamic>[]});
+          break;
+        case 'tv_connect':
+          _host = '${m['host']}'.trim();
+          await _connectTo(_host!);
+          break;
+        case 'tv_code':
+          await _finishPairing('${m['code']}');
+          break;
+        case 'tv_key':
+          final k = _keyMap['${m['k']}'];
+          if (k != null) await _press(k);
+          break;
+        case 'tv_text':
+          await _text(m);
+          break;
+        case 'tv_app':
+          try {
+            _tv?.openLink('${m['link']}');
+          } catch (_) {
+            _tv = null;
+          }
+          break;
+      }
+    } catch (e) {
+      if (t == 'tv_connect' || t == 'tv_code') {
+        _emit({'t': 'tv_state', 'state': 'error', 'msg': _errText(e)});
+      }
+    }
+  }
+
+  @override
+  void send(Map<String, dynamic> m) {
+    _handle(m);
+  }
+
+  @override
+  void close() {
+    _closed = true;
+    try {
+      _tv?.close();
+    } catch (_) {}
+    _tv = null;
+    if (!_ctl.isClosed) _ctl.close();
+  }
 }
 
 /// ---------------- التحديث الذاتي ----------------
@@ -272,6 +506,13 @@ class _ConnectPageState extends State<ConnectPage> {
 
   final _manualIp = TextEditingController();
 
+  Future<void> _openTvDirect() async {
+    final r = DirectTvRemote();
+    await Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => TvPage(remote: r)));
+    r.close();
+  }
+
   Future<void> _openManual() async {
     final ip = _manualIp.text.trim();
     if (ip.isEmpty) return;
@@ -368,10 +609,7 @@ class _ConnectPageState extends State<ConnectPage> {
                   const SizedBox(height: 14),
                   FilledButton.tonalIcon(
                     style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 22)),
-                    onPressed: () {
-                      setState(() => _mode = 'tv');
-                      _search();
-                    },
+                    onPressed: _openTvDirect,
                     icon: const Icon(Icons.tv),
                     label: const Text('ربط الشاشة', style: TextStyle(fontSize: 18)),
                   ),
@@ -1019,13 +1257,13 @@ class _TvPageState extends State<TvPage> {
 
   void _onText(String cur) {
     if (cur.length > _prev.length && cur.startsWith(_prev)) {
-      r.send({'t': 'tv_text', 's': cur.substring(_prev.length)});
+      r.send({'t': 'tv_text', 's': cur.substring(_prev.length), 'all': cur});
     } else if (cur.length < _prev.length) {
       for (var i = 0; i < _prev.length - cur.length; i++) {
         _key('DEL');
       }
     } else if (cur != _prev) {
-      r.send({'t': 'tv_text', 's': cur});
+      r.send({'t': 'tv_text', 's': cur, 'all': cur});
     }
     _prev = cur;
     if (cur.length > 40) {
