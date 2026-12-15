@@ -47,16 +47,32 @@ object Updater {
     fun download(activity: Activity, onProgress: (Int) -> Unit): File {
         val out = File(activity.cacheDir, "PhoneRemoteTV-update.apk")
         if (out.exists()) out.delete()
-        val c = URL(base + "PhoneRemoteTV.apk").openConnection() as HttpURLConnection
+        var c: HttpURLConnection? = null
         try {
-            c.connectTimeout = 10000
-            c.readTimeout = 20000
-            c.instanceFollowRedirects = true
-            if (c.responseCode != 200) throw RuntimeException("HTTP ${c.responseCode}")
-            val total = c.contentLengthLong
+            // أحياناً يكون الملف قيد الرفع على GitHub فيرجع 404 لحظياً، فنعيد المحاولة
+            for (attempt in 0..2) {
+                val cc = URL(base + "PhoneRemoteTV.apk").openConnection() as HttpURLConnection
+                cc.connectTimeout = 10000
+                cc.readTimeout = 20000
+                cc.instanceFollowRedirects = true
+                val code = cc.responseCode
+                if (code == 200) {
+                    c = cc
+                    break
+                }
+                cc.disconnect()
+                if (code != 404 || attempt == 2) {
+                    throw RuntimeException(
+                        if (code == 404) "HTTP 404 (الملف لسا ينرفع، جرّب بعد دقيقة)" else "HTTP $code"
+                    )
+                }
+                Thread.sleep(4000)
+            }
+            val conn = c ?: throw RuntimeException("HTTP 404")
+            val total = conn.contentLengthLong
             var got = 0L
             var last = -1
-            c.inputStream.use { input ->
+            conn.inputStream.use { input ->
                 out.outputStream().use { output ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
@@ -77,7 +93,7 @@ object Updater {
             if (total > 0 && got != total) throw RuntimeException("التنزيل ناقص")
             return out
         } finally {
-            c.disconnect()
+            c?.disconnect()
         }
     }
 
