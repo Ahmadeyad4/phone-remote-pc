@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.media.AudioManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -296,7 +297,28 @@ class RemoteService : AccessibilityService() {
         dispatchGesture(g, cb, null)
     }
 
+    /** أعمق عنصر قابل للنقر تحت المؤشر (يعمل حتى لو التلفزيون يتجاهل لمسات dispatchGesture) */
+    private fun clickableAt(x: Int, y: Int): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        var best: AccessibilityNodeInfo? = null
+        val rect = Rect()
+        fun walk(n: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 60) return
+            n.getBoundsInScreen(rect)
+            if (!rect.contains(x, y)) return
+            if (n.isClickable && n.isEnabled) best = n
+            for (i in 0 until n.childCount) {
+                val c = n.getChild(i) ?: continue
+                walk(c, depth + 1)
+            }
+        }
+        try { walk(root, 0) } catch (e: Exception) {}
+        return best
+    }
+
     private fun tap() {
+        val n = clickableAt(cx.toInt(), cy.toInt())
+        if (n != null && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return
         gesture(cx, cy, cx, cy, 50)
     }
 
