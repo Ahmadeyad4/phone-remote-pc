@@ -389,7 +389,7 @@ class _ConnectPageState extends State<ConnectPage> {
                   const SizedBox(height: 16),
                   const Text('جارٍ البحث عن الابتوب…', textAlign: TextAlign.center),
                 ] else if (_laptops.isEmpty) ...[
-                  const Text(
+                  Text(
                     _mode == 'tv'
                         ? 'لم أجد أي شاشة.\nتأكد أن تطبيق التلفزيون مفتوح وخدمة Phone Remote مفعّلة وأن الهاتف على نفس الواي فاي.'
                         : 'لم أجد أي ابتوب.\nتأكد أن البرنامج يعمل على الابتوب وأن الهاتف على نفس الواي فاي.',
