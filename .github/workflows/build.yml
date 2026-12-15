@@ -60,17 +60,23 @@ jobs:
           path: PhoneRemote.apk
 
   windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Embed version
+        shell: bash
+        run: |
+          printf 'VERSION = "%s"\nREPO = "%s"\n' "${{ needs.version.outputs.full }}" "${{ github.repository }}" > server/_appversion.py
+          cat server/_appversion.py
       - name: Build PhoneRemote.exe
         run: |
           pip install aiohttp pynput qrcode pillow pystray androidtvremote2 zeroconf pyinstaller
           cd server
-          pyinstaller --onefile --noconsole --name PhoneRemote --icon icon.ico --add-data "index.html;." --add-data "icon.png;." --collect-submodules pynput --collect-submodules pystray --collect-all androidtvremote2 --collect-submodules zeroconf --hidden-import cryptography --hidden-import aiofiles server.py
+          pyinstaller --onefile --noconsole --name PhoneRemote --icon icon.ico --add-data "index.html;." --add-data "icon.png;." --collect-submodules pynput --collect-submodules pystray --collect-all androidtvremote2 --collect-submodules zeroconf --hidden-import cryptography --hidden-import aiofiles --hidden-import _appversion server.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
@@ -90,7 +96,7 @@ jobs:
           gradle-version: "8.9"
       - name: Build TV APK
         working-directory: tv
-        run: gradle assembleRelease --no-daemon -PappVersionName=${{ needs.version.outputs.full }} -PappVersionCode=${{ needs.version.outputs.code }}
+        run: gradle assembleRelease --no-daemon -PappVersionName=${{ needs.version.outputs.full }} -PappVersionCode=${{ needs.version.outputs.code }} -PappRepo=${{ github.repository }}
       - name: Sign TV APK
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
