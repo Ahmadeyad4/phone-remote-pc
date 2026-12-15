@@ -9,7 +9,21 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.v.outputs.full }}
+      code: ${{ steps.v.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          BASE=$(tr -d ' \r\n' < VERSION)
+          echo "full=$BASE.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
   android:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,12 +39,21 @@ jobs:
           flutter create --platforms=android --org com.phoneremote --project-name phone_remote build_app
           cp app/lib/main.dart build_app/lib/main.dart
           cp -r app/icons/. build_app/android/app/src/main/res/
-          sed -i 's|android:label="[^"]*"|android:label="Phone Remote"|' build_app/android/app/src/main/AndroidManifest.xml
+          python3 tools/patch_flutter_android.py build_app
           cd build_app
           flutter pub add web_socket_channel shared_preferences
-          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application android:usesCleartextTraffic="true"|' android/app/src/main/AndroidManifest.xml
-          flutter build apk --release
-          cp build/app/outputs/flutter-apk/app-release.apk ../PhoneRemote.apk
+          flutter build apk --release \
+            --build-name=${{ needs.version.outputs.full }} \
+            --build-number=${{ needs.version.outputs.code }} \
+            --dart-define=APP_VERSION=${{ needs.version.outputs.full }} \
+            --dart-define=REPO=${{ github.repository }}
+          cp build/app/outputs/flutter-apk/app-release.apk ../PhoneRemote-unsigned.apk
+      - name: Sign APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: bash tools/sign.sh PhoneRemote-unsigned.apk PhoneRemote.apk
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
@@ -54,6 +77,7 @@ jobs:
           path: server/dist/PhoneRemote.exe
 
   tv:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,15 +90,22 @@ jobs:
           gradle-version: "8.9"
       - name: Build TV APK
         working-directory: tv
-        run: gradle assembleDebug --no-daemon
-      - run: cp tv/app/build/outputs/apk/debug/app-debug.apk PhoneRemoteTV.apk
+        run: gradle assembleRelease --no-daemon -PappVersionName=${{ needs.version.outputs.full }} -PappVersionCode=${{ needs.version.outputs.code }}
+      - name: Sign TV APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          ls tv/app/build/outputs/apk/release/
+          bash tools/sign.sh tv/app/build/outputs/apk/release/app-release-unsigned.apk PhoneRemoteTV.apk
       - uses: actions/upload-artifact@v4
         with:
           name: tv-apk
           path: PhoneRemoteTV.apk
 
   release:
-    needs: [android, windows, tv]
+    needs: [version, android, windows, tv]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -83,6 +114,9 @@ jobs:
         with:
           path: out
           merge-multiple: true
+      - name: version.json
+        run: |
+          echo '{"version":"${{ needs.version.outputs.full }}"}' > out/version.json
       - uses: ncipollo/release-action@v1
         with:
           tag: latest
