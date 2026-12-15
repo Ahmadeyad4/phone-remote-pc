@@ -169,7 +169,8 @@ class ConnectPage extends StatefulWidget {
 
 class _ConnectPageState extends State<ConnectPage> {
   List<Laptop> _laptops = [];
-  bool _searching = true;
+  bool _searching = false;
+  String? _mode; // null = شاشة الاختيار، 'pc' = ابتوب، 'tv' = شاشة
   String? _msg;
   UpdateInfo? _update;
   double? _progress;
@@ -178,7 +179,6 @@ class _ConnectPageState extends State<ConnectPage> {
   @override
   void initState() {
     super.initState();
-    _search();
     _checkUpdate();
   }
 
@@ -257,6 +257,7 @@ class _ConnectPageState extends State<ConnectPage> {
     try {
       found = await discoverLaptops();
     } catch (_) {}
+    found = found.where((l) => l.type == _mode).toList();
     if (!mounted) return;
     setState(() {
       _laptops = found;
@@ -274,23 +275,7 @@ class _ConnectPageState extends State<ConnectPage> {
   Future<void> _openManual() async {
     final ip = _manualIp.text.trim();
     if (ip.isEmpty) return;
-    var type = 'tv';
-    try {
-      final sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-      final c = Completer<String?>();
-      sock.listen((ev) {
-        if (ev != RawSocketEvent.read) return;
-        final d = sock.receive();
-        if (d == null || c.isCompleted) return;
-        try {
-          c.complete('${jsonDecode(utf8.decode(d.data))['type'] ?? 'pc'}');
-        } catch (_) {}
-      });
-      sock.send(utf8.encode('PHONE_REMOTE_DISCOVER'), InternetAddress(ip), 8766);
-      final r = await c.future.timeout(const Duration(milliseconds: 1500), onTimeout: () => null);
-      sock.close();
-      if (r != null) type = r;
-    } catch (_) {}
+    final type = _mode ?? 'tv';
     await _open(Laptop(ip, ip, 8765, type));
   }
 
@@ -366,23 +351,54 @@ class _ConnectPageState extends State<ConnectPage> {
                 if (_update != null) _updateCard(),
                 const Icon(Icons.touch_app_rounded, size: 56),
                 const SizedBox(height: 16),
-                Text('ريموت الابتوب',
+                Text(_mode == 'tv' ? 'ريموت الشاشة' : _mode == 'pc' ? 'ريموت الابتوب' : 'Phone Remote',
                     textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.headlineMedium),
                 const SizedBox(height: 24),
+                if (_mode == null) ...[
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 22)),
+                    onPressed: () {
+                      setState(() => _mode = 'pc');
+                      _search();
+                    },
+                    icon: const Icon(Icons.laptop),
+                    label: const Text('ربط الابتوب', style: TextStyle(fontSize: 18)),
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 22)),
+                    onPressed: () {
+                      setState(() => _mode = 'tv');
+                      _search();
+                    },
+                    icon: const Icon(Icons.tv),
+                    label: const Text('ربط الشاشة', style: TextStyle(fontSize: 18)),
+                  ),
+                ] else ...[
+                TextButton.icon(
+                  onPressed: () => setState(() {
+                    _mode = null;
+                    _msg = null;
+                  }),
+                  icon: const Icon(Icons.arrow_forward),
+                  label: const Text('رجوع'),
+                ),
                 if (_searching) ...[
                   const Center(child: CircularProgressIndicator()),
                   const SizedBox(height: 16),
                   const Text('جارٍ البحث عن الابتوب…', textAlign: TextAlign.center),
                 ] else if (_laptops.isEmpty) ...[
                   const Text(
-                    'لم أجد أي ابتوب.\nتأكد أن البرنامج يعمل على الابتوب وأن الهاتف على نفس الواي فاي.',
+                    _mode == 'tv'
+                        ? 'لم أجد أي شاشة.\nتأكد أن تطبيق التلفزيون مفتوح وخدمة Phone Remote مفعّلة وأن الهاتف على نفس الواي فاي.'
+                        : 'لم أجد أي ابتوب.\nتأكد أن البرنامج يعمل على الابتوب وأن الهاتف على نفس الواي فاي.',
                     textAlign: TextAlign.center,
                   ),
                   const SizedBox(height: 16),
                   FilledButton(onPressed: _search, child: const Text('بحث مرة أخرى')),
                 ] else ...[
-                  const Text('اختر الابتوب:', textAlign: TextAlign.center),
+                  Text(_mode == 'tv' ? 'اختر الشاشة:' : 'اختر الابتوب:', textAlign: TextAlign.center),
                   const SizedBox(height: 8),
                   for (final l in _laptops)
                     Card(
@@ -395,9 +411,9 @@ class _ConnectPageState extends State<ConnectPage> {
                     ),
                   TextButton(onPressed: _search, child: const Text('تحديث')),
                 ],
-                if (!_searching) ...[
+                if (!_searching && _mode != null) ...[
                   const SizedBox(height: 20),
-                  const Text('أو اكتب عنوان IP يدوياً (يظهر على شاشة التلفزيون):',
+                  Text(_mode == 'tv' ? 'أو اكتب عنوان IP يدوياً (يظهر على شاشة التلفزيون):' : 'أو اكتب عنوان IP الابتوب يدوياً:',
                       textAlign: TextAlign.center),
                   const SizedBox(height: 8),
                   TextField(
@@ -416,6 +432,7 @@ class _ConnectPageState extends State<ConnectPage> {
                   Text(_msg!,
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                ],
                 ],
                 const SizedBox(height: 24),
                 Text('الإصدار $kVersion',
